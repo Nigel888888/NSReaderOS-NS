@@ -1450,6 +1450,37 @@ void loop() {
   if (gpio.wasUsbStateChanged() && !activityManager.isReaderActivity()) {
     activityManager.requestUpdate();
   }
+
+  // The status-bar battery number is painted into the framebuffer, but E-ink
+  // keeps the old pixels until a repaint. Poll at a low rate and request a
+  // FAST-only status repaint when the fused value moves by 5 points. Skip the
+  // reader (a page repaint is visible and expensive) and Standby (no numeric
+  // battery). This fixed the "internal 100%, screen still 88%" stale display
+  // without adding a flash to every 1% charge tick.
+  {
+    static unsigned long lastBatteryStatusCheckMs = 0;
+    static uint16_t lastBatteryStatusPercent = 0xFFFF;
+    const unsigned long batteryStatusNow = millis();
+    if (batteryStatusNow - lastBatteryStatusCheckMs >= 10000UL) {
+      lastBatteryStatusCheckMs = batteryStatusNow;
+      const uint16_t batteryStatusPercent = powerManager.getBatteryPercentage();
+      const bool batteryStatusChanged =
+          lastBatteryStatusPercent == 0xFFFF ||
+          batteryStatusPercent >= lastBatteryStatusPercent + 5 ||
+          (lastBatteryStatusPercent >= 5 && batteryStatusPercent <= lastBatteryStatusPercent - 5);
+      if (batteryStatusChanged) {
+        const bool firstSample = lastBatteryStatusPercent == 0xFFFF;
+        lastBatteryStatusPercent = batteryStatusPercent;
+        bool inStandby = false;
+#ifdef RICKYOS_PRODUCT
+        inStandby = activityManager.standbyShowing();
+#endif
+        if (!firstSample && !activityManager.isReaderActivity() && !inStandby) {
+          activityManager.requestStatusRefresh();
+        }
+      }
+    }
+  }
 #ifndef CROSSPOINT_EMULATED
   if (gpio.wasInputModalityChanged() && gpio.hasTouch() && UITheme::getInstance().hasMainTabs() &&
       !activityManager.isReaderActivity()) {

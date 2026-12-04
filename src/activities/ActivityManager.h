@@ -85,6 +85,10 @@ class ActivityManager {
   // One-shot flag consumed on the render task to upgrade the main-tab switch
   // frame from DU to GL16: clears ghosting without a black full-refresh flash.
   std::atomic<bool> mainTabSwitchRefreshPending{false};
+  // Battery/status-bar repaint: FAST only, and it must not consume the
+  // periodic full-clean debt. Otherwise a slow charge would flash the panel
+  // every few repaints just to move a two-digit number.
+  std::atomic<bool> statusOnlyRefreshPending{false};
   std::atomic<uint32_t> idleRenderGeneration{0};
   std::atomic<const char*> lastIdleCancel{"none"};
   std::atomic<bool> lastIdleCancelRearms{false};
@@ -225,6 +229,10 @@ class ActivityManager {
   // If immediate is true, the update will be triggered immediately.
   // Otherwise, it will be deferred until the end of the current loop iteration.
   void requestUpdate(bool immediate = false);
+
+  // Repaint only because a small status value changed (battery percentage).
+  // Like a tab switch, this skips the periodic clean cadence and forces FAST.
+  void requestStatusRefresh();
 
   // Trigger a render and block until it completes.
   // Must NOT be called from the render task or while holding a RenderLock.

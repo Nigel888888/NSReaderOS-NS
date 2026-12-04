@@ -233,6 +233,7 @@ void ActivityManager::renderTaskLoop() {
         // navigation frame can opt out of the GC16 clean. The user wants the
         // selection capsule to simply move with no panel flash on tab changes.
         const bool tabSwitchPending = mainTabSwitchRefreshPending.exchange(false, std::memory_order_relaxed);
+        const bool statusOnlyPending = statusOnlyRefreshPending.exchange(false, std::memory_order_relaxed);
         // Typing (one frame per keystroke) and the short AI-explain
         // request/popup burst emit frames fast enough to drive this cadence to
         // a full flash mid-action. Those screens opt out; no other refresh
@@ -249,7 +250,7 @@ void ActivityManager::renderTaskLoop() {
           if (preset == Mode::REFRESH_MODE_ULTRA) cleanEvery = kUiCleanEveryUltra;
           else if (preset == Mode::REFRESH_MODE_HD) cleanEvery = kUiCleanEveryHd;
           else if (preset == Mode::REFRESH_MODE_FAST) cleanEvery = kUiCleanEveryFast;
-          if (tabSwitchPending) {
+          if (tabSwitchPending || statusOnlyPending) {
             gUiFramesSinceClean = 0;  // defer the periodic clean; this frame picks its own mode
           } else if (++gUiFramesSinceClean >= cleanEvery) {
             renderer.requestNextFullRefresh();
@@ -269,6 +270,13 @@ void ActivityManager::renderTaskLoop() {
           if (!currentActivity->isReaderActivity() && ++gNavGhostSwitches >= kNavGhostCleanAfterSwitches) {
             gNavGhostSwitches = 0;
           }
+          renderer.requestNextRefresh(HalDisplay::FAST_REFRESH);
+        }
+        if (statusOnlyPending) {
+          // Battery percentage changed while the page was idle. E-ink keeps
+          // the old pixels until a repaint; use the same no-flash waveform as
+          // a navigation frame and do not charge this repaint to the clean
+          // debt, so charging cannot trigger repeated full flashes.
           renderer.requestNextRefresh(HalDisplay::FAST_REFRESH);
         }
         // No idle wake is armed for nav ghosting any more: the (single, sparse)
@@ -1033,6 +1041,11 @@ void ActivityManager::requestUpdate(bool immediate) {
     requestedUpdate = true;
   }
 }
+void ActivityManager::requestStatusRefresh() {
+  statusOnlyRefreshPending.store(true, std::memory_order_relaxed);
+  requestUpdate();
+}
+
 void ActivityManager::requestUpdateAndWait() {
   cancelIdleRender();
   if (!renderTaskHandle) {
