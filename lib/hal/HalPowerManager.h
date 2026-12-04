@@ -21,6 +21,7 @@ class HalPowerManager {
   mutable unsigned long _batteryLastPollMs = 0;   // Timestamp of last battery read in milliseconds
   mutable uint16_t _batteryRawPercent = 0;        // Last fused SOC before display calibration
   mutable bool _batteryRawValid = false;          // Whether _batteryRawPercent has been sampled
+  mutable unsigned long _batteryLastRiseMs = 0;   // Timestamp of the last allowed SOC rebound
 
   enum LockMode { None, NormalSpeed };
   LockMode currentLockMode = None;
@@ -42,6 +43,11 @@ class HalPowerManager {
   // voltage-derived level before the display is capped; the tolerance keeps
   // normal voltage sag from causing a visible cliff.
   static constexpr uint8_t BATTERY_VOLTAGE_TOLERANCE_PCT = 15;
+  // Discharge may drop immediately, but a rebound is paced so a stale PMU SOC
+  // cannot turn a sagged 15% into 77% after an e-ink refresh. Active charging
+  // is allowed to climb faster, but only on PMU state 2 (not FULL_INFERRED).
+  static constexpr unsigned long BATTERY_RISE_IDLE_MS = 10000;
+  static constexpr unsigned long BATTERY_RISE_CHARGING_MS = 2000;
 
   void begin();
 

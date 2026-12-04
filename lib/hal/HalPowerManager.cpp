@@ -551,15 +551,31 @@ uint16_t HalPowerManager::getBatteryPercentage() const {
     // PMU SOC is the primary source; use the same 1S voltage curve as the ADC
     // backend when the PMU reports SOC unknown.
     const uint16_t history = _batteryRawValid ? _batteryRawPercent : 101;
-    uint16_t raw = status.percentageKnown ? status.percentage
-                                          : BatteryMonitor::percentageFromMillivolts(status.millivolts, history);
-    const bool charging = status.chargingKnown && status.charging;
+    const uint16_t reportedSoc = status.percentageKnown ? status.percentage : 0;
+    uint16_t raw = status.percentageKnown
+                       ? status.percentage
+                       : BatteryMonitor::percentageFromMillivolts(status.millivolts, history);
+    const bool statusCharging = status.chargingKnown && status.charging;
+
+    // Read the PMU charge byte directly. BatteryMonitor maps FULL_INFERRED (3)
+    // to charging, but that state has been observed while running from the
+    // cell; only CHARGING (2) is accepted as active charging here.
+    bool pmuRawValid = false;
+#if FREEINK_DEVICE_READPICO
+    uint16_t pmuMv = 0;
+    uint16_t pmuSocPermille = 0;
+    uint8_t pmuChargeState = 0;
+    pmuRawValid = BoardReadPico::pmuBattery(pmuMv, pmuSocPermille, pmuChargeState);
+#endif
+    const bool activeCharging = pmuRawValid ? (pmuChargeState == 2) : statusCharging;
 
     // A PMU that has drifted high must not keep showing 70% while the cell is
-    // already near empty. Cap the displayed SOC by the voltage-derived level,
-    // with a tolerance for ordinary sag; never cap while charging.
-    if (!charging && status.millivoltsKnown) {
-      const uint16_t voltageLevel = BatteryMonitor::percentageFromMillivolts(status.millivolts, history);
+    // already near empty. Cap the displayed SOC by the voltage-derived level
+    // on every sample. A transient low-voltage sag during an e-ink refresh
+    // must not be able to unlock a stale, much higher SOC afterwards.
+    uint16_t voltageLevel = 0;
+    if (status.millivoltsKnown) {
+      voltageLevel = BatteryMonitor::percentageFromMillivolts(status.millivolts, history);
       const uint16_t allowed =
           voltageLevel > 100 - BATTERY_VOLTAGE_TOLERANCE_PCT
               ? static_cast<uint16_t>(100)
@@ -567,11 +583,24 @@ uint16_t HalPowerManager::getBatteryPercentage() const {
       if (raw > allowed) raw = allowed;
     }
 
-    // Discharging should go down immediately but recover at most one point per
-    // poll. This removes the "70% -> 0% overnight" rebound illusion without
-    // hiding a genuine charge cycle.
-    if (_batteryRawValid && !charging && raw > _batteryRawPercent) {
-      raw = static_cast<uint16_t>(_batteryRawPercent + 1);
+    // The displayed level may drop immediately. A rebound is paced and limited
+    // to one point per step: 15% -> 77% is no longer a single accepted sample,
+    // even when the PMU claims it is charging. Active charging (state 2) is
+    // allowed to climb every 2 s; all other recoveries need 10 s per point.
+    if (_batteryRawValid && raw > _batteryRawPercent) {
+      const unsigned long riseInterval =
+          activeCharging ? BATTERY_RISE_CHARGING_MS : BATTERY_RISE_IDLE_MS;
+      if (_batteryLastRiseMs == 0 || (now - _batteryLastRiseMs) >= riseInterval) {
+        uint16_t next = static_cast<uint16_t>(_batteryRawPercent + 1);
+        if (next > 100) next = 100;
+        raw = next;
+        _batteryLastRiseMs = now;
+      } else {
+        raw = _batteryRawPercent;
+      }
+    } else if (_batteryRawValid && raw < _batteryRawPercent) {
+      // A real drop cancels any pending rebound credit.
+      _batteryLastRiseMs = now;
     }
 
     _batteryRawPercent = raw;
@@ -579,6 +608,40 @@ uint16_t HalPowerManager::getBatteryPercentage() const {
     // Apply the display offset to the *fused* reading, never to the cached
     // value (which would compound the correction on every poll).
     _batteryCachedPercent = BatteryCalibration::apply(raw);
+
+    // Periodic raw telemetry is invaluable for distinguishing "cell voltage
+    // recovered" from "PMU charge state lied". Keep it low-rate so it does
+    // not become another source of standby drain.
+    static unsigned long lastBatteryDiagMs = 0;
+    static uint16_t lastLoggedPercent = 101;
+    const bool jumped = lastLoggedPercent <= 100 && _batteryCachedPercent > lastLoggedPercent + 15;
+    if (lastBatteryDiagMs == 0 || jumped || (now - lastBatteryDiagMs) >= 30000UL) {
+      lastBatteryDiagMs = now;
+#if FREEINK_DEVICE_READPICO
+      LOG_INF("PWR",
+              "BAT diag pmu=%d mV=%u permille=%u chg=%u soc=%u voltLvl=%u fused=%u shown=%u charge=%d/%d",
+              pmuRawValid ? 1 : 0,
+              static_cast<unsigned>(pmuMv),
+              static_cast<unsigned>(pmuSocPermille),
+              static_cast<unsigned>(pmuChargeState),
+              static_cast<unsigned>(reportedSoc),
+              static_cast<unsigned>(voltageLevel),
+              static_cast<unsigned>(raw),
+              static_cast<unsigned>(_batteryCachedPercent),
+              statusCharging ? 1 : 0,
+              activeCharging ? 1 : 0);
+#else
+      LOG_INF("PWR",
+              "BAT diag soc=%u voltLvl=%u fused=%u shown=%u charge=%d/%d",
+              static_cast<unsigned>(reportedSoc),
+              static_cast<unsigned>(voltageLevel),
+              static_cast<unsigned>(raw),
+              static_cast<unsigned>(_batteryCachedPercent),
+              statusCharging ? 1 : 0,
+              activeCharging ? 1 : 0);
+#endif
+      lastLoggedPercent = _batteryCachedPercent;
+    }
     return _batteryCachedPercent;
   }
 
