@@ -11,6 +11,7 @@
 #include <esp_wifi.h>
 
 #if CROSSPOINT_EMULATED == 0
+#include <BatteryMonitor.h>
 #include <HalDisplay.h>
 #include <HalGPIO.h>
 #include <HalPowerManager.h>
@@ -54,6 +55,47 @@ constexpr uint32_t kNtpTimeoutMs = 12000u;
 constexpr uint32_t kSyncDelayMs = 1500u;
 #if CROSSPOINT_EMULATED == 0
 constexpr uint32_t kMaxLightSleepSeconds = 60u;
+#endif
+
+#if defined(RICKYOS_PRODUCT) && CROSSPOINT_EMULATED == 0
+// Hard floor independent of the user's auto-off setting. A pack left in
+// Standby with auto-off set to "never" must not be allowed to reach 0 V: the
+// PMU then cannot boot the host and the device looks dead. Use the raw PMU
+// telemetry, never the display-calibrated percentage, for protection.
+constexpr uint16_t kCriticalBatteryMv = 3300;
+constexpr uint16_t kCriticalBatterySocMv = 3600;  // SOC-only cutoff guard
+constexpr uint8_t kCriticalBatteryPercent = 3;
+constexpr unsigned long kCriticalBatteryHoldMs = 10000;
+
+void checkStandbyCriticalBattery() {
+  static const BatteryMonitor battery;
+  static unsigned long criticalSince = 0;
+  const BatteryMonitor::Status status = battery.readStatus();
+
+  if ((status.chargingKnown && status.charging) || gpio.isUsbConnected()) {
+    criticalSince = 0;
+    return;
+  }
+  const bool known = status.percentageKnown || status.millivoltsKnown;
+  const bool socCritical = status.percentageKnown && status.percentage <= kCriticalBatteryPercent &&
+                           (!status.millivoltsKnown || status.millivolts <= kCriticalBatterySocMv);
+  const bool critical = socCritical || (status.millivoltsKnown && status.millivolts <= kCriticalBatteryMv);
+  if (!known || !critical) {
+    criticalSince = 0;
+    return;
+  }
+  if (criticalSince == 0) {
+    criticalSince = millis();
+    return;
+  }
+  if (millis() - criticalSince >= kCriticalBatteryHoldMs) {
+    criticalSince = 0;
+    LOG_ERR("STANDBY", "Critical battery raw=%umV soc=%u%%; requesting power-off",
+            static_cast<unsigned>(status.millivoltsKnown ? status.millivolts : 0),
+            static_cast<unsigned>(status.percentageKnown ? status.percentage : 0));
+    activityManager.requestPowerOff();
+  }
+}
 #endif
 
 // Face factory table. Add new faces by appending a row here and including the
@@ -555,6 +597,9 @@ void StandbyActivity::loop() {
   if (mappedInput.wasAnyReleased() || mappedInput.wasSwipe() != MappedInputManager::SwipeDir::None) {
     lastInputMs_ = millis();
   }
+#ifdef RICKYOS_PRODUCT
+  checkStandbyCriticalBattery();
+#endif
   pumpTimeSync();
   // Standby left alone long enough powers off (Settings -> Display & Standby).
   const unsigned long powerOffMs = SETTINGS.getStandbyPowerOffMs();

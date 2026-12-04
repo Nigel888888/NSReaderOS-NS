@@ -181,10 +181,11 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // Host-side battery display calibration. Read Pico's SOC is computed inside
   // the CW32L010 PMU and is read-only from the host (the PMU does not accept a
   // battery profile), so calibration is applied to the *displayed* percentage
-  // only. Stored as a base of 100; 90..110 in steps of 2 => -10%..+10%.
-  static constexpr uint8_t BATTERY_CALIBRATION_MIN = 90;
-  static constexpr uint8_t BATTERY_CALIBRATION_MAX = 110;
-  static constexpr uint8_t BATTERY_CALIBRATION_STEP = 2;
+  // only. Stored as a base of 100; 80..125 in steps of 5 => -20%..+25%.
+  // The wider range covers packs whose PMU fuel gauge drifted beyond +/-10.
+  static constexpr uint8_t BATTERY_CALIBRATION_MIN = 80;
+  static constexpr uint8_t BATTERY_CALIBRATION_MAX = 125;
+  static constexpr uint8_t BATTERY_CALIBRATION_STEP = 5;
   static constexpr uint8_t BATTERY_CALIBRATION_DEFAULT = 100;
   // Highest old enum slot; values <= this in a saved file are legacy, because
   // every real percentage is >= 100.

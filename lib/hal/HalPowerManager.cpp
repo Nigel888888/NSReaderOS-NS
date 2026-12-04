@@ -122,6 +122,11 @@ std::atomic<bool> g_sideKeyBusy{false};
 HalPowerManager::LightSleepWakeReason lightSleepReadPico(const uint32_t seconds) {
   using LightSleepWakeReason = HalPowerManager::LightSleepWakeReason;
   constexpr uint64_t kIoeIntMask = 1ULL << READPICO_IOE_INT;
+  // The PMU raises BATTERY_SAMPLE_READY every 30 s. That is a real expander
+  // interrupt, but it is not user input. Returning to Standby for every sample
+  // kept the host awake for the resleep delay, so re-arm the remaining sleep
+  // here instead. Cap the loop so a stuck line cannot spin forever.
+  constexpr uint8_t kMaxNonKeyResleeps = 16;
 
   if (seconds == 0) {
     LOG_ERR("PWR", "Invalid light-sleep request: seconds=0");
@@ -134,101 +139,113 @@ HalPowerManager::LightSleepWakeReason lightSleepReadPico(const uint32_t seconds)
     return LightSleepWakeReason::Failed;
   }
 
-  // Release a pending assertion first: the expander's INT# is open-drain and NOT
-  // latched, and reading its Input register is what releases it (fca9555.h).
-  // Leaving a stale low on the line would end the sleep immediately.
 #ifdef RICKYOS_PRODUCT
-  // Presses so far were already read as key levels; drop their PMU events so its
-  // interrupt line releases and the next press changes INT# again. Left queued,
-  // the full FIFO holds that line and no press can end the sleep. The newest event
-  // id seen now marks the boundary: after the sleep only a later press counts, so
-  // an old event the PMU reports late cannot close Standby by itself.
-  bool keyDown = false;
-  const uint16_t boundary = g_standbyKeyBoundary;
-  const bool queuedPress = BoardReadPico::takePmuKeyPress(keyDown, boundary);
-  const uint16_t lastIdBeforeSleep = BoardReadPico::pmuLastEventId();
-  STANDBY_DIAG("pre-sleep %us: drained press=%d keyDown=%d int=%d lastId=%u boundary=%u",
-               static_cast<unsigned>(seconds), queuedPress, keyDown, BoardReadPico::ioeIntAsserted(), lastIdBeforeSleep,
-               boundary);
-  g_standbyKeyBoundary = lastIdBeforeSleep;
-  if (boundary != 0 && (queuedPress || keyDown)) {
-    // A press since the last wake that the main loop never judged: answer it now.
-    return keyDown ? LightSleepWakeReason::PowerButtonHeld : LightSleepWakeReason::PowerButton;
-  }
+  const unsigned long sleepStart = millis();
 #endif
-  BoardReadPico::clearIoeInt();
+  uint32_t remaining = seconds;
 
-  if (!freeink::PowerManager::armLightSleepWakeupLevels(kIoeIntMask, 0)) {
-    LOG_ERR("PWR", "Failed to arm the GPIO%d light-sleep wake", READPICO_IOE_INT);
-    return LightSleepWakeReason::Failed;
-  }
-  const esp_err_t timerError = esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(seconds) * 1000000ULL);
-  if (timerError != ESP_OK) {
-    freeink::PowerManager::clearLightSleepWakeup(kIoeIntMask);
-    LOG_ERR("PWR", "Failed to arm the light-sleep timer: %d", static_cast<int>(timerError));
-    return LightSleepWakeReason::Failed;
-  }
+  for (uint8_t cycle = 0; cycle < kMaxNonKeyResleeps; ++cycle) {
+    bool keyDown = false;
+    uint16_t lastIdBeforeSleep = 0;
 
-  const esp_err_t sleepError = esp_light_sleep_start();
-  const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
-  freeink::PowerManager::clearLightSleepWakeup(kIoeIntMask);
-  const esp_err_t timerCleanupError = esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
-
-  if (sleepError != ESP_OK) {
-    LOG_ERR("PWR", "Light sleep failed: %d", static_cast<int>(sleepError));
-    return LightSleepWakeReason::Failed;
-  }
-  if (timerCleanupError != ESP_OK) {
-    LOG_ERR("PWR", "Failed to clean up the light-sleep timer: %d", static_cast<int>(timerCleanupError));
-    return LightSleepWakeReason::Failed;
-  }
-
+    // Release a pending assertion first: the expander's INT# is open-drain and
+    // NOT latched, and reading its Input register is what releases it. Leaving
+    // a stale low on the line would end the sleep immediately.
 #ifdef RICKYOS_PRODUCT
-  // The PMU's key event is authoritative, whatever ended the sleep: a press can
-  // also land just before a timer wake (read_pico main/sleep.c does the same).
-  const bool wakePress = BoardReadPico::takePmuKeyPress(keyDown, lastIdBeforeSleep);
-  STANDBY_DIAG("woke cause=%d press=%d keyDown=%d lastId=%u type=%u", static_cast<int>(cause), wakePress, keyDown,
-               BoardReadPico::pmuLastEventId(), BoardReadPico::pmuLastEventType());
-  if (wakePress && keyDown) {
-    // Still down as the sleep ends: main.cpp's 50 ms key poll tells a tap from a
-    // hold, but a quick tap can be over before it looks, and then nothing ended
-    // Standby (device: a second press was needed). Watch the key here briefly: let go
-    // within kTapWindowMs is a tap; still down hands the hold to main.cpp.
-    constexpr unsigned long kTapWindowMs = 500;
-    const unsigned long watchStart = millis();
-    while (keyDown && millis() - watchStart < kTapWindowMs) {
-      delay(20);
-      (void)BoardReadPico::takePmuKeyPress(keyDown, BoardReadPico::pmuLastEventId());
+    // Presses so far were already read as key levels; drop their PMU events so
+    // its interrupt line releases and the next press changes INT# again. Left
+    // queued, the full FIFO holds that line and no press can end the sleep.
+    const uint16_t boundary = g_standbyKeyBoundary;
+    const bool queuedPress = BoardReadPico::takePmuKeyPress(keyDown, boundary);
+    lastIdBeforeSleep = BoardReadPico::pmuLastEventId();
+    STANDBY_DIAG("pre-sleep %us: drained press=%d keyDown=%d int=%d lastId=%u boundary=%u",
+                 static_cast<unsigned>(remaining), queuedPress, keyDown, BoardReadPico::ioeIntAsserted(),
+                 lastIdBeforeSleep, boundary);
+    g_standbyKeyBoundary = lastIdBeforeSleep;
+    if (boundary != 0 && (queuedPress || keyDown)) {
+      // A press since the last wake that the main loop never judged: answer it now.
+      return keyDown ? LightSleepWakeReason::PowerButtonHeld : LightSleepWakeReason::PowerButton;
     }
-    STANDBY_DIAG("wake key %s after %lums", keyDown ? "held" : "released", millis() - watchStart);
-  }
-  g_standbyKeyBoundary = BoardReadPico::pmuLastEventId();
-  if (g_standbyKeyBoundary == 0) g_standbyKeyBoundary = 1;  // 0 means "no wake yet"
-  if (wakePress) {
-    return keyDown ? LightSleepWakeReason::PowerButtonHeld : LightSleepWakeReason::PowerButton;
-  }
-  if (cause == ESP_SLEEP_WAKEUP_GPIO) {
-    // Another expander input (card detect, charger): stay awake a while, as before.
-    LOG_INF("PWR", "Light sleep ended by an expander input, not the key");
-    return LightSleepWakeReason::Failed;
-  }
 #endif
-  switch (cause) {
-    case ESP_SLEEP_WAKEUP_TIMER:
-      return LightSleepWakeReason::Timer;
-    case ESP_SLEEP_WAKEUP_GPIO:
-      // The armed line is the expander INT#, i.e. the PMU's own interrupt (power
-      // key, AC-in, RTC alarm) or any other expander input change (card detect,
-      // PGOOD). Reported as PowerButton because that is the only "an external
-      // event ended the sleep" value the enum has; StandbyActivity leaves
-      // immersive standby on it, which is the correct response to any of them.
-      // No waitForPowerButtonRelease(): the key is PMU-owned and there is no GPIO
-      // to poll.
-      return LightSleepWakeReason::PowerButton;
-    default:
-      LOG_ERR("PWR", "Unexpected light-sleep wake cause: %d", static_cast<int>(cause));
+    BoardReadPico::clearIoeInt();
+
+    if (!freeink::PowerManager::armLightSleepWakeupLevels(kIoeIntMask, 0)) {
+      LOG_ERR("PWR", "Failed to arm the GPIO%d light-sleep wake", READPICO_IOE_INT);
       return LightSleepWakeReason::Failed;
+    }
+    const esp_err_t timerError = esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(remaining) * 1000000ULL);
+    if (timerError != ESP_OK) {
+      freeink::PowerManager::clearLightSleepWakeup(kIoeIntMask);
+      LOG_ERR("PWR", "Failed to arm the light-sleep timer: %d", static_cast<int>(timerError));
+      return LightSleepWakeReason::Failed;
+    }
+
+    const esp_err_t sleepError = esp_light_sleep_start();
+    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    freeink::PowerManager::clearLightSleepWakeup(kIoeIntMask);
+    const esp_err_t timerCleanupError = esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+
+    if (sleepError != ESP_OK) {
+      LOG_ERR("PWR", "Light sleep failed: %d", static_cast<int>(sleepError));
+      return LightSleepWakeReason::Failed;
+    }
+    if (timerCleanupError != ESP_OK) {
+      LOG_ERR("PWR", "Failed to clean up the light-sleep timer: %d", static_cast<int>(timerCleanupError));
+      return LightSleepWakeReason::Failed;
+    }
+
+#ifdef RICKYOS_PRODUCT
+    // The PMU's key event is authoritative, whatever ended the sleep: a press can
+    // also land just before a timer wake (read_pico main/sleep.c does the same).
+    const bool wakePress = BoardReadPico::takePmuKeyPress(keyDown, lastIdBeforeSleep);
+    STANDBY_DIAG("woke cause=%d press=%d keyDown=%d lastId=%u type=%u", static_cast<int>(cause), wakePress, keyDown,
+                 BoardReadPico::pmuLastEventId(), BoardReadPico::pmuLastEventType());
+    if (wakePress && keyDown) {
+      // Still down as the sleep ends: main.cpp's 50 ms key poll tells a tap from a
+      // hold, but a quick tap can be over before it looks, and then nothing ended
+      // Standby (device: a second press was needed). Watch the key here briefly.
+      constexpr unsigned long kTapWindowMs = 500;
+      const unsigned long watchStart = millis();
+      while (keyDown && millis() - watchStart < kTapWindowMs) {
+        delay(20);
+        (void)BoardReadPico::takePmuKeyPress(keyDown, BoardReadPico::pmuLastEventId());
+      }
+      STANDBY_DIAG("wake key %s after %lums", keyDown ? "held" : "released", millis() - watchStart);
+    }
+    g_standbyKeyBoundary = BoardReadPico::pmuLastEventId();
+    if (g_standbyKeyBoundary == 0) g_standbyKeyBoundary = 1;  // 0 means "no wake yet"
+    if (wakePress) {
+      return keyDown ? LightSleepWakeReason::PowerButtonHeld : LightSleepWakeReason::PowerButton;
+    }
+    if (cause == ESP_SLEEP_WAKEUP_GPIO) {
+      // PMU battery sample / charger / card detect: not user input. Sleep for
+      // the rest of the original window without waking Standby's main loop.
+      const unsigned long elapsed = millis() - sleepStart;
+      if (elapsed < seconds) {
+        remaining = seconds - static_cast<uint32_t>(elapsed);
+        if (remaining == 0) remaining = 1;
+        STANDBY_DIAG("non-key expander wake, resleep %us", static_cast<unsigned>(remaining));
+        continue;
+      }
+      return LightSleepWakeReason::Timer;
+    }
+#endif
+    switch (cause) {
+      case ESP_SLEEP_WAKEUP_TIMER:
+        return LightSleepWakeReason::Timer;
+      case ESP_SLEEP_WAKEUP_GPIO:
+        // The armed line is the expander INT#, i.e. the PMU's own interrupt (power
+        // key, AC-in, RTC alarm) or another expander input change. On non-product
+        // builds there is no PMU key boundary, so preserve the old behaviour.
+        return LightSleepWakeReason::PowerButton;
+      default:
+        LOG_ERR("PWR", "Unexpected light-sleep wake cause: %d", static_cast<int>(cause));
+        return LightSleepWakeReason::Failed;
+    }
   }
+
+  LOG_ERR("PWR", "Too many non-key light-sleep wakeups; yielding to Standby");
+  return LightSleepWakeReason::Failed;
 }
 #endif  // FREEINK_DEVICE_READPICO
 }  // namespace
@@ -526,13 +543,42 @@ uint16_t HalPowerManager::getBatteryPercentage() const {
     }
 
     _batteryLastPollMs = now;
-    uint16_t percent = 0;
-    if (!battery.readPercentageChecked(percent)) {
+    const BatteryMonitor::Status status = battery.readStatus();
+    if (!status.percentageKnown && !status.millivoltsKnown) {
       return _batteryCachedPercent;
     }
-    // Apply the display offset to the *fresh* reading, never to the cached
+
+    // PMU SOC is the primary source; use the same 1S voltage curve as the ADC
+    // backend when the PMU reports SOC unknown.
+    const uint16_t history = _batteryRawValid ? _batteryRawPercent : 101;
+    uint16_t raw = status.percentageKnown ? status.percentage
+                                          : BatteryMonitor::percentageFromMillivolts(status.millivolts, history);
+    const bool charging = status.chargingKnown && status.charging;
+
+    // A PMU that has drifted high must not keep showing 70% while the cell is
+    // already near empty. Cap the displayed SOC by the voltage-derived level,
+    // with a tolerance for ordinary sag; never cap while charging.
+    if (!charging && status.millivoltsKnown) {
+      const uint16_t voltageLevel = BatteryMonitor::percentageFromMillivolts(status.millivolts, history);
+      const uint16_t allowed =
+          voltageLevel > 100 - BATTERY_VOLTAGE_TOLERANCE_PCT
+              ? static_cast<uint16_t>(100)
+              : static_cast<uint16_t>(voltageLevel + BATTERY_VOLTAGE_TOLERANCE_PCT);
+      if (raw > allowed) raw = allowed;
+    }
+
+    // Discharging should go down immediately but recover at most one point per
+    // poll. This removes the "70% -> 0% overnight" rebound illusion without
+    // hiding a genuine charge cycle.
+    if (_batteryRawValid && !charging && raw > _batteryRawPercent) {
+      raw = static_cast<uint16_t>(_batteryRawPercent + 1);
+    }
+
+    _batteryRawPercent = raw;
+    _batteryRawValid = true;
+    // Apply the display offset to the *fused* reading, never to the cached
     // value (which would compound the correction on every poll).
-    _batteryCachedPercent = BatteryCalibration::apply(percent);
+    _batteryCachedPercent = BatteryCalibration::apply(raw);
     return _batteryCachedPercent;
   }
 

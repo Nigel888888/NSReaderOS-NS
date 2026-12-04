@@ -298,7 +298,7 @@ inline const std::vector<SettingInfo>& getBaseSettingsList() {
                             CrossPointSettings::UI_FONT_SCALE_STEP},
                            "uiFontScale", StrId::STR_CAT_SYSTEM),
         // Host-side display offset for the PMU-reported SOC (see the field in
-        // CrossPointSettings). 100 = no correction; 90..110 = -10%..+10%.
+        // CrossPointSettings). 100 = no correction; 80..125 = -20%..+25%.
         SettingInfo::Value(StrId::STR_BATTERY_CALIBRATION, &CrossPointSettings::batteryCalibration,
                            {CrossPointSettings::BATTERY_CALIBRATION_MIN, CrossPointSettings::BATTERY_CALIBRATION_MAX,
                             CrossPointSettings::BATTERY_CALIBRATION_STEP},

@@ -17,8 +17,10 @@ class HalPowerManager {
   int normalFreq = 0;  // MHz
   bool isLowPower = false;
 
-  mutable int _batteryCachedPercent = 0;         // Last read battery percentage (0-100)
-  mutable unsigned long _batteryLastPollMs = 0;  // Timestamp of last battery read in milliseconds
+  mutable int _batteryCachedPercent = 0;          // Last displayed battery percentage (0-100)
+  mutable unsigned long _batteryLastPollMs = 0;   // Timestamp of last battery read in milliseconds
+  mutable uint16_t _batteryRawPercent = 0;        // Last fused SOC before display calibration
+  mutable bool _batteryRawValid = false;          // Whether _batteryRawPercent has been sampled
 
   enum LockMode { None, NormalSpeed };
   LockMode currentLockMode = None;
@@ -36,6 +38,10 @@ class HalPowerManager {
 #endif
   static constexpr unsigned long IDLE_POWER_SAVING_MS = 3000;  // ms
   static constexpr unsigned long BATTERY_POLL_MS = 1500;       // ms
+  // The PMU SOC is not field-calibrated. Allow it to sit this far above the
+  // voltage-derived level before the display is capped; the tolerance keeps
+  // normal voltage sag from causing a visible cliff.
+  static constexpr uint8_t BATTERY_VOLTAGE_TOLERANCE_PCT = 15;
 
   void begin();
 

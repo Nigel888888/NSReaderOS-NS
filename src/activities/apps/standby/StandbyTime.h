@@ -6,10 +6,10 @@
 namespace standby_time {
 
 constexpr uint32_t kLightSleepIdleMs = 35000u;
-// After a wake that was neither the key nor the timer, sleep again this soon instead
-// of waiting kLightSleepIdleMs. The PMU raises BATTERY_SAMPLE_READY (0x11) every 30 s
-// and has no command to mask it; treated as input, it kept Standby awake most of
-// the time. The pause only bounds the loop if the line keeps changing.
+// Fallback after a wake that was neither the key nor the timer. The PMU raises
+// BATTERY_SAMPLE_READY (0x11) every 30 s and has no command to mask it; the HAL
+// now re-arms the remaining light sleep inside lightSleepReadPico(), so this
+// 500 ms pause is only reached when that resleep loop gives up.
 constexpr uint32_t kResleepAfterOtherWakeMs = 500u;
 
 bool isSynced();
