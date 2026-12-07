@@ -127,8 +127,13 @@ void TickTickStore::ensureDir() {
 bool TickTickStore::loadToken(std::string& token) {
   token.clear();
   std::string text;
-  if (!Storage.readFileToString("TKTK", tokenPath().c_str(), MAX_TOKEN_LENGTH + 1, text)) return false;
+  if (!Storage.readFileToString("TKTK", tokenPath().c_str(), MAX_TOKEN_LENGTH + 1, text)) {
+    LOG_ERR("TKTK", "no token file at %s", tokenPath().c_str());
+    return false;
+  }
   token = trim(text);
+  LOG_INF("TKTK", "token loaded: len=%d prefix=%s", (int)token.size(),
+          token.size() >= 3 ? token.substr(0, 3).c_str() : "");
   return !token.empty();
 }
 
@@ -251,9 +256,14 @@ bool TickTickStore::completeTask(void* session, const std::string& token, const 
 int TickTickStore::fetchTasks(void* session, const std::string& token, std::vector<Task>& tasks,
                               const std::function<bool()>& shouldAbort) {
   tasks.clear();
+  LOG_INF("TKTK", "fetch start: tokenLen=%d wifi=%d", (int)token.size(),
+          (int)(WiFi.status() == WL_CONNECTED));
   if (token.empty()) return -1;
   if (WiFi.status() != WL_CONNECTED) return -1;
-  if (!HttpDownloader::hasMemoryForTls()) return -1;
+  if (!HttpDownloader::hasMemoryForTls()) {
+    LOG_ERR("TKTK", "TLS preflight rejected");
+    return -1;
+  }
 
   pluginhttp::Headers headers;
   headers.emplace_back("Authorization", "Bearer " + token);
@@ -264,35 +274,55 @@ int TickTickStore::fetchTasks(void* session, const std::string& token, std::vect
   String projectsResponse;
   const int projectStatus = pluginhttp::request(asSession(session), projectsUrl, "GET", "", headers,
                                                 projectsResponse, MAX_RESPONSE, nullptr, shouldAbort);
+  LOG_INF("TKTK", "GET /project: http=%d bytes=%d", projectStatus, (int)projectsResponse.length());
   if (projectStatus < 200 || projectStatus >= 300) {
     LOG_ERR("TKTK", "project list failed: %d", projectStatus);
     return -1;
   }
   JsonDocument projectsDoc;
-  if (deserializeJson(projectsDoc, projectsResponse) != DeserializationError::Ok) return -1;
+  if (deserializeJson(projectsDoc, projectsResponse) != DeserializationError::Ok) {
+    LOG_ERR("TKTK", "project JSON parse failed");
+    return -1;
+  }
   JsonArray projects = projectsDoc.as<JsonArray>();
-  if (projects.isNull()) return -1;
+  if (projects.isNull()) {
+    LOG_ERR("TKTK", "project JSON is not an array");
+    return -1;
+  }
+  LOG_INF("TKTK", "projects count=%d", (int)projects.size());
 
   // Step 2: fetch tasks per project. TickTick has no global task endpoint.
   for (JsonObject project : projects) {
-    if (shouldAbort && shouldAbort()) return -1;
+    if (shouldAbort && shouldAbort()) { LOG_ERR("TKTK", "aborted during projects"); return -1; }
     const char* pid = project["id"];
     if (!pid || !*pid) continue;
     const std::string dataUrl = std::string(API_BASE) + "/project/" + pid + "/data";
     String dataResponse;
     const int status = pluginhttp::request(asSession(session), dataUrl, "GET", "", headers, dataResponse,
                                            MAX_RESPONSE, nullptr, shouldAbort);
-    if (status < 200 || status >= 300) continue;  // skip a failing list
+    if (status < 200 || status >= 300) {
+      LOG_ERR("TKTK", "project %.8s data http=%d", pid, status);
+      continue;  // skip a failing list
+    }
     JsonDocument doc;
-    if (deserializeJson(doc, dataResponse) != DeserializationError::Ok) continue;
+    if (deserializeJson(doc, dataResponse) != DeserializationError::Ok) {
+      LOG_ERR("TKTK", "project %.8s data JSON parse failed", pid);
+      continue;
+    }
     const char* rawPid = doc["project"]["id"] | pid;
     JsonArray taskArr = doc["tasks"];
-    if (taskArr.isNull()) continue;
+    if (taskArr.isNull()) {
+      LOG_ERR("TKTK", "project %.8s has no tasks array", pid);
+      continue;
+    }
+    int total = 0, active = 0, done = 0;
     for (JsonObject item : taskArr) {
+      ++total;
       const char* id = item["id"];
       if (!id || !*id) continue;
       const int statusCode = item["status"] | 0;
-      if (statusCode != 0) continue;  // 0 = normal/incomplete; 2 = completed
+      if (statusCode != 0) { ++done; continue; }  // 0 = normal/incomplete; 2 = completed
+      ++active;
       Task t;
       t.id = id;
       t.pid = rawPid ? rawPid : pid;
@@ -305,12 +335,14 @@ int TickTickStore::fetchTasks(void* session, const std::string& token, std::vect
       tasks.push_back(std::move(t));
       if (tasks.size() >= MAX_TASKS) break;
     }
+    LOG_INF("TKTK", "project %.8s: total=%d active=%d done=%d", pid, total, active, done);
     if (tasks.size() >= MAX_TASKS) break;
   }
 
   // Merge in offline-pending ids so they stay hidden until write-back.
   std::vector<std::pair<std::string, std::string>> pending;
   loadPending(pending);
+  const size_t beforeHide = tasks.size();
   tasks.erase(std::remove_if(tasks.begin(), tasks.end(), [&pending](const Task& t) {
                 for (const auto& p : pending) {
                   if (p.first == t.pid && p.second == t.id) return true;
@@ -318,6 +350,8 @@ int TickTickStore::fetchTasks(void* session, const std::string& token, std::vect
                 return false;
               }),
               tasks.end());
+  LOG_INF("TKTK", "fetch done: active=%d hiddenByPending=%d saved=%d", (int)beforeHide,
+          (int)(beforeHide - tasks.size()), (int)tasks.size());
 
   saveTasks(tasks);
   return static_cast<int>(tasks.size());

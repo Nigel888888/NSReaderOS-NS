@@ -47,7 +47,7 @@ constexpr int DETAIL_BACK_H = 36;
 constexpr int DETAIL_BACK_PAD = 8;
 constexpr int CARD_GAP = 10;
 constexpr int CARD_RADIUS = 8;
-constexpr unsigned long MESSAGE_MS = 3000;
+constexpr unsigned long MESSAGE_MS = 6000;
 constexpr unsigned long NETWORK_DEADLINE_MS = 60000;
 constexpr const char* UI_STATE_PATH = "/.crosspoint/agenda/ui-state.txt";
 
