@@ -188,12 +188,13 @@ bool HalClock::startSntp() {
       _syncState = ClockSyncState::Failed;
       return false;
     }
-    // Mainland-reachable servers are listed first so time sync does not depend
-    // on the content profile: pool.ntp.org / time.nist.gov are frequently
+    // Mainland-reachable servers listed first so time sync works regardless of
+    // the content profile: pool.ntp.org / time.nist.gov are frequently
     // unreachable from CN networks, which froze the date-driven home calendar
-    // and reading stats. The global servers remain as fallbacks.
+    // and reading stats. ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE supports at
+    // most 3 servers, so keep one global server as a fallback by default.
     esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(
-        4, ESP_SNTP_SERVER_LIST("ntp.aliyun.com", "ntp.tencent.com", "cn.pool.ntp.org", "pool.ntp.org"));
+        3, ESP_SNTP_SERVER_LIST("ntp.aliyun.com", "ntp.tencent.com", "pool.ntp.org"));
     if (_useChinaServers) {
       config = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(
           3, ESP_SNTP_SERVER_LIST("ntp.aliyun.com", "ntp.tencent.com", "cn.pool.ntp.org"));
