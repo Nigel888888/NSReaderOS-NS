@@ -5,12 +5,14 @@
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <I18n.h>
+#include <SecureHttpClient.h>
 #include <WiFi.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <variant>
 
 #include "MappedInputManager.h"
@@ -20,6 +22,7 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/TaskWatchdog.h"
+#include "util/TickTickStore.h"
 #include "util/TimeUtils.h"
 
 namespace {
@@ -52,6 +55,9 @@ constexpr const char* UI_STATE_PATH = "/.crosspoint/agenda/ui-state.txt";
 // entry still added noticeable latency. Keep it for the firmware lifetime.
 std::vector<AgendaStore::Event> gEventsCache;
 bool gEventsCached = false;
+// Same for the bidirectional task list.
+std::vector<TickTickStore::Task> gTasksCache;
+bool gTasksCached = false;
 
 bool hit(const Rect& r, int x, int y) {
   return r.width > 0 && r.height > 0 && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
@@ -80,10 +86,18 @@ AgendaActivity::~AgendaActivity() = default;
 void AgendaActivity::loadConfig() {
   subscriptionUrl.clear();
   hasSubscription = AgendaStore::loadUrl(subscriptionUrl);
+  taskToken.clear();
+  hasToken = TickTickStore::loadToken(taskToken);
+}
+
+freeink::SecureHttpClient* AgendaActivity::taskSession() {
+  if (!taskSession_) taskSession_ = makeUniqueNoThrow<freeink::SecureHttpClient>();
+  return taskSession_.get();
 }
 
 void AgendaActivity::rememberCursor() {
   if (view == View::Detail) return;
+  if (view == View::Tasks) { tasksSelected = selected; tasksScroll = scrollTop; return; }
   if (view == View::Today) { todaySelected = selected; todayScroll = scrollTop; }
   else if (view == View::Week) { weekSelected = selected; weekScroll = scrollTop; }
   else { allSelected = selected; allScroll = scrollTop; }
@@ -93,11 +107,12 @@ void AgendaActivity::saveState() {
   rememberCursor();
   if (!Storage.exists("/.crosspoint/agenda")) Storage.mkdir("/.crosspoint/agenda");
   const View persisted = view == View::Detail ? View::Today : view;
-  char buf[256];
+  char buf[320];
   std::snprintf(buf, sizeof(buf),
-                "view=%d\ntoday=%d\ntodayScroll=%d\nweek=%d\nweekScroll=%d\nall=%d\nallScroll=%d\n",
+                "view=%d\ntoday=%d\ntodayScroll=%d\nweek=%d\nweekScroll=%d\nall=%d\nallScroll=%d\n"
+                "tasks=%d\ntasksScroll=%d\n",
                 static_cast<int>(persisted), todaySelected, todayScroll, weekSelected, weekScroll, allSelected,
-                allScroll);
+                allScroll, tasksSelected, tasksScroll);
   Storage.writeFile(UI_STATE_PATH, String(buf));
 }
 
@@ -108,7 +123,7 @@ void AgendaActivity::loadState() {
     const char* p = std::strstr(text.c_str(), key);
     return p ? std::atoi(p + std::strlen(key)) : fallback;
   };
-  const int v = std::clamp(readInt("view=", 0), 0, static_cast<int>(View::All));
+  const int v = std::clamp(readInt("view=", 0), 0, static_cast<int>(View::Tasks));
   view = static_cast<View>(v);
   todaySelected = std::max(0, readInt("today=", 0));
   todayScroll = std::max(0, readInt("todayScroll=", 0));
@@ -116,6 +131,8 @@ void AgendaActivity::loadState() {
   weekScroll = std::max(0, readInt("weekScroll=", 0));
   allSelected = std::max(0, readInt("all=", 0));
   allScroll = std::max(0, readInt("allScroll=", 0));
+  tasksSelected = std::max(0, readInt("tasks=", 0));
+  tasksScroll = std::max(0, readInt("tasksScroll=", 0));
 }
 
 void AgendaActivity::onEnter() {
@@ -134,10 +151,16 @@ void AgendaActivity::onEnter() {
     gEventsCached = true;
   }
   events = gEventsCache;
+  if (!gTasksCached) {
+    TickTickStore::loadTasks(gTasksCache);
+    gTasksCached = true;
+  }
+  tasks = gTasksCache;
   const uint32_t now = TimeUtils::getCurrentValidTimestamp();
   todayOrdinal = TimeUtils::getLocalDayOrdinal(now);
   if (view == View::Today) { selected = todaySelected; scrollTop = todayScroll; }
   else if (view == View::Week) { selected = weekSelected; scrollTop = weekScroll; }
+  else if (view == View::Tasks) { selected = tasksSelected; scrollTop = tasksScroll; }
   else { selected = allSelected; scrollTop = allScroll; }
   rebuildRows();
   if (selected >= static_cast<int>(rows.size())) selected = rows.empty() ? 0 : static_cast<int>(rows.size()) - 1;
@@ -155,7 +178,22 @@ void AgendaActivity::showMessage(const std::string& text) {
   requestUpdate();
 }
 
+void AgendaActivity::rebuildTaskRows() {
+  rows.clear();
+  rows.reserve(tasks.size());
+  for (size_t i = 0; i < tasks.size(); ++i) {
+    const TickTickStore::Task& t = tasks[i];
+    Row r;
+    r.title = t.title;
+    r.subtitle = t.timeText.empty() ? std::string(tr(STR_AGENDA_TASK_NO_TIME)) : t.timeText;
+    r.date = t.dayOrdinal ? agendaDateLabel(static_cast<uint32_t>(t.dayOrdinal)) : std::string();
+    r.eventIndex = static_cast<int>(i);  // reused as task index in Tasks view
+    rows.push_back(std::move(r));
+  }
+}
+
 void AgendaActivity::rebuildRows() {
+  if (view == View::Tasks) { rebuildTaskRows(); return; }
   rows.clear();
   rows.reserve(events.size());
   for (size_t i = 0; i < events.size(); ++i) {
@@ -180,6 +218,7 @@ void AgendaActivity::selectTab(View target) {
   view = target;
   if (view == View::Today) { selected = todaySelected; scrollTop = todayScroll; }
   else if (view == View::Week) { selected = weekSelected; scrollTop = weekScroll; }
+  else if (view == View::Tasks) { selected = tasksSelected; scrollTop = tasksScroll; }
   else { selected = allSelected; scrollTop = allScroll; }
   rebuildRows();
   clampScroll();
@@ -239,6 +278,75 @@ void AgendaActivity::setSubscription() {
         showMessage(tr(STR_AGENDA_URL_SAVED));
       },
       tr(STR_AGENDA_URL_PROMPT), std::string("https://"), AgendaStore::MAX_URL_LENGTH);
+}
+
+void AgendaActivity::setToken() {
+  startActivityForResultWith<KeyboardEntryActivity>(
+      [this](const ActivityResult& result) {
+        if (result.isCancelled) return;
+        const auto* entry = std::get_if<KeyboardResult>(&result.data);
+        if (!entry || entry->text.empty()) return;
+        const std::string token = entry->text;
+        // tp_... tokens from TickTick web settings. Stored solely in a local
+        // file; never logged or sent anywhere except the official API host.
+        if (!TickTickStore::saveToken(token)) {
+          showMessage(tr(STR_AGENDA_TOKEN_INVALID));
+          return;
+        }
+        taskToken = token;
+        hasToken = true;
+        showMessage(tr(STR_AGENDA_TOKEN_SAVED));
+      },
+      tr(STR_AGENDA_TOKEN_PROMPT), std::string(), TickTickStore::MAX_TOKEN_LENGTH);
+}
+
+void AgendaActivity::refreshTasks() {
+  if (!hasToken || taskToken.empty()) {
+    showMessage(tr(STR_AGENDA_TOKEN_MISSING));
+    return;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    showMessage(tr(STR_AGENDA_NO_WIFI));
+    startActivityForResultWith<WifiSelectionActivity>(
+        [this](const ActivityResult& result) {
+          const auto* wifiResult = std::get_if<WifiResult>(&result.data);
+          if (!result.isCancelled && wifiResult && wifiResult->connected) {
+            phase = Phase::FetchTasks;
+            requestUpdate();
+          }
+        },
+        true);
+    return;
+  }
+  phase = Phase::FetchTasks;
+  requestUpdate();
+}
+
+void AgendaActivity::completeSelectedTask() {
+  if (selected < 0 || selected >= static_cast<int>(tasks.size())) return;
+  const TickTickStore::Task& t = tasks[selected];
+  const std::string pid = t.pid;
+  const std::string id = t.id;
+
+  // Mark done locally first (instant feedback), queue for write-back.
+  tasks.erase(tasks.begin() + selected);
+  gTasksCache = tasks;
+  TickTickStore::saveTasks(tasks);
+  TickTickStore::queueCompletion(pid, id);
+  rebuildTaskRows();
+  clampScroll();
+  ensureCursorVisible();
+  armedIndex = -1;
+
+  if (!hasToken || taskToken.empty() || WiFi.status() != WL_CONNECTED) {
+    showMessage(tr(STR_AGENDA_TASK_OFFLINE));
+    return;
+  }
+  // Write back through the API immediately.
+  pendingCompletePid = pid;
+  pendingCompleteId = id;
+  phase = Phase::Completing;
+  requestUpdate();
 }
 
 void AgendaActivity::openDetail(int index) {
@@ -324,6 +432,67 @@ void AgendaActivity::loop() {
     return;
   }
 
+  if (phase == Phase::FetchTasks) {
+    resetTaskWatchdogIfSubscribed();
+    const unsigned long started = millis();
+    const auto shouldAbort = [this, started]() { return networkShouldAbort(started); };
+
+    // Replay offline completions first, so a task ticked off while offline is
+    // written back before we refresh the list from the server.
+    int succeeded = 0;
+    TickTickStore::flushPending(taskSession(), taskToken, succeeded, shouldAbort);
+    resetTaskWatchdogIfSubscribed();
+
+    std::vector<TickTickStore::Task> fetched;
+    const int count = TickTickStore::fetchTasks(taskSession(), taskToken, fetched, shouldAbort);
+    resetTaskWatchdogIfSubscribed();
+    if (count >= 0) {
+      tasks = std::move(fetched);
+      gTasksCache = tasks;
+      gTasksCached = true;
+      rebuildTaskRows();
+      clampScroll();
+      ensureCursorVisible();
+      armedIndex = -1;
+      char msg[64];
+      std::snprintf(msg, sizeof(msg), tr(STR_AGENDA_TASK_SYNC_DONE), count);
+      showMessage(msg);
+    } else {
+      showMessage(tr(STR_AGENDA_TASK_SYNC_FAILED));
+    }
+    phase = Phase::Idle;
+    return;
+  }
+
+  if (phase == Phase::Completing) {
+    resetTaskWatchdogIfSubscribed();
+    const unsigned long started = millis();
+    const auto shouldAbort = [this, started]() { return networkShouldAbort(started); };
+    const bool ok = TickTickStore::completeTask(taskSession(), taskToken, pendingCompletePid,
+                                                pendingCompleteId, shouldAbort);
+    resetTaskWatchdogIfSubscribed();
+    if (ok) {
+      // Remove the just-synced id from the pending queue so it is not written
+      // back a second time on the next sync.
+      std::vector<std::pair<std::string, std::string>> pending;
+      TickTickStore::loadPending(pending);
+      pending.erase(std::remove_if(pending.begin(), pending.end(),
+                                   [this](const std::pair<std::string, std::string>& p) {
+                                     return p.first == pendingCompletePid && p.second == pendingCompleteId;
+                                   }),
+                    pending.end());
+      TickTickStore::savePending(pending);
+      showMessage(tr(STR_AGENDA_TASK_COMPLETE_DONE));
+    } else {
+      // Keep it queued: a later sync replays the write-back.
+      showMessage(tr(STR_AGENDA_TASK_COMPLETE_FAILED));
+    }
+    pendingCompletePid.clear();
+    pendingCompleteId.clear();
+    phase = Phase::Idle;
+    return;
+  }
+
   if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     if (view == View::Detail) {
       view = View::Today;
@@ -346,8 +515,15 @@ void AgendaActivity::loop() {
       if (hit(tabRects[0], tx, ty)) { selectTab(View::Today); return; }
       if (hit(tabRects[1], tx, ty)) { selectTab(View::Week); return; }
       if (hit(tabRects[2], tx, ty)) { selectTab(View::All); return; }
-      if (hit(refreshButton, tx, ty)) { refresh(); return; }
-      if (hit(configButton, tx, ty)) { setSubscription(); return; }
+      if (hit(tabRects[3], tx, ty)) { selectTab(View::Tasks); return; }
+      if (hit(refreshButton, tx, ty)) {
+        if (view == View::Tasks) refreshTasks(); else refresh();
+        return;
+      }
+      if (hit(configButton, tx, ty)) {
+        if (view == View::Tasks) setToken(); else setSubscription();
+        return;
+      }
     }
 
     if (view == View::Detail) {
@@ -382,7 +558,8 @@ void AgendaActivity::loop() {
         }
         armedIndex = -1;
         saveState();
-        openDetail(idx);
+        if (view == View::Tasks) completeSelectedTask();
+        else openDetail(idx);
       }
       return;
     }
@@ -413,8 +590,11 @@ void AgendaActivity::loop() {
     else if (mappedInput.wasReleased(MappedInputManager::Button::ScreenUp)) next = selected - 1;
     else if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
       if (selected >= 0 && selected < static_cast<int>(rows.size())) {
-        if (armedIndex == selected) { armedIndex = -1; openDetail(selected); }
-        else { armedIndex = selected; requestUpdate(); }
+        if (armedIndex == selected) {
+          armedIndex = -1;
+          if (view == View::Tasks) completeSelectedTask();
+          else openDetail(selected);
+        } else { armedIndex = selected; requestUpdate(); }
       }
       return;
     }
@@ -501,11 +681,11 @@ void AgendaActivity::drawTabs() {
   const auto& metrics = UITheme::getInstance().getMetrics();
   const int y = metrics.topPadding + metrics.headerHeight + TAB_TOP;
   const int width = renderer.getScreenWidth() - 2 * SIDE_PAD;
-  const int segW = (width - TAB_GAP * 2) / 3;
-  const char* labels[3] = {tr(STR_AGENDA_TODAY), tr(STR_AGENDA_WEEK), tr(STR_AGENDA_ALL)};
-  const View views[3] = {View::Today, View::Week, View::All};
+  const int segW = (width - TAB_GAP * 3) / 4;
+  const char* labels[4] = {tr(STR_AGENDA_TODAY), tr(STR_AGENDA_WEEK), tr(STR_AGENDA_ALL), tr(STR_AGENDA_TASKS)};
+  const View views[4] = {View::Today, View::Week, View::All, View::Tasks};
   renderer.fillRoundedRect(SIDE_PAD, y, width, TAB_H, TAB_H / 2, Color::LightGray);
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < 4; ++i) {
     tabRects[i] = Rect{SIDE_PAD + i * (segW + TAB_GAP), y, segW, TAB_H};
     const bool active = view == views[i];
     if (active) {
@@ -526,8 +706,13 @@ void AgendaActivity::drawBottomBar() {
   const int btnW = (width - BAR_GAP) / 2;
   refreshButton = Rect{SIDE_PAD, barY, btnW, BAR_H};
   configButton = Rect{SIDE_PAD + btnW + BAR_GAP, barY, btnW, BAR_H};
-  GUI.drawActionButton(renderer, refreshButton, tr(STR_AGENDA_REFRESH), false);
-  GUI.drawActionButton(renderer, configButton, tr(STR_AGENDA_SUBSCRIBE), false);
+  if (view == View::Tasks) {
+    GUI.drawActionButton(renderer, refreshButton, tr(STR_AGENDA_SYNC_TASKS), false);
+    GUI.drawActionButton(renderer, configButton, tr(STR_AGENDA_SET_TOKEN), false);
+  } else {
+    GUI.drawActionButton(renderer, refreshButton, tr(STR_AGENDA_REFRESH), false);
+    GUI.drawActionButton(renderer, configButton, tr(STR_AGENDA_SUBSCRIBE), false);
+  }
 }
 
 void AgendaActivity::drawEventList() {
@@ -548,6 +733,32 @@ void AgendaActivity::drawEventList() {
            : view == View::Week ? tr(STR_AGENDA_NO_WEEK)
            : tr(STR_AGENDA_NO_EVENTS);
   }
+  if (empty) {
+    renderer.drawText(kAgendaFont, SIDE_PAD, listBounds.y + 20, empty);
+    return;
+  }
+  const int first = listFirstIndex();
+  const int visible = std::max(1, listBounds.height / (rowHeight + rowGap));
+  const int last = std::min(static_cast<int>(rows.size()), first + visible + 1);
+  for (int i = first; i < last; ++i) {
+    drawCardRow(rowRectFor(i - first, listBounds, rowHeight, rowGap), rows[i], i == selected);
+  }
+}
+
+void AgendaActivity::drawTaskList() {
+  drawHeaderAndTabs();
+  drawTabs();
+  drawBottomBar();
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const int top = listTop();
+  const int barY = renderer.getScreenHeight() - metrics.buttonHintsHeight - BAR_H;
+  listBounds = Rect{SIDE_PAD, top, renderer.getScreenWidth() - 2 * SIDE_PAD, barY - CARD_GAP - top};
+  rowHeight = renderer.getLineHeight(kAgendaFont) * 2 + 28;
+  rowGap = CARD_GAP;
+
+  const char* empty = nullptr;
+  if (!hasToken) empty = tr(STR_AGENDA_TOKEN_MISSING);
+  else if (rows.empty()) empty = tr(STR_AGENDA_NO_TASKS);
   if (empty) {
     renderer.drawText(kAgendaFont, SIDE_PAD, listBounds.y + 20, empty);
     return;
@@ -605,6 +816,7 @@ void AgendaActivity::render(RenderLock&&) {
   }
 
   if (view == View::Detail) drawDetail();
+  else if (view == View::Tasks) drawTaskList();
   else drawEventList();
   drawMessage();
 

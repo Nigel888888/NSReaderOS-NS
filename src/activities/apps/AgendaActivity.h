@@ -3,12 +3,19 @@
 #include <I18n.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "activities/Activity.h"
 #include "components/Rect.h"
 #include "util/AgendaStore.h"
+#include "util/TickTickStore.h"
+
+// Forward-declared: reused TLS session for the bidirectional task API.
+namespace freeink {
+class SecureHttpClient;
+}
 
 // Read-only TickTick / Dida365 agenda, backed by a user-supplied ICS
 // subscription URL that lives ONLY in a local config file on the device.
@@ -34,8 +41,8 @@ class AgendaActivity final : public Activity {
   void render(RenderLock&&) override;
 
  private:
-  enum class View : uint8_t { Today, Week, All, Detail };
-  enum class Phase : uint8_t { Idle, FetchRequested, Fetching };
+  enum class View : uint8_t { Today, Week, All, Tasks, Detail };
+  enum class Phase : uint8_t { Idle, FetchRequested, Fetching, FetchTasks, Completing };
 
   struct Row {
     std::string title;
@@ -46,10 +53,12 @@ class AgendaActivity final : public Activity {
 
   void loadConfig();
   void rebuildRows();
+  void rebuildTaskRows();
   void drawHeaderAndTabs();
   void drawTabs();
   void drawBottomBar();
   void drawEventList();
+  void drawTaskList();
   void drawDetail();
   void drawMessage();
 
@@ -72,6 +81,18 @@ class AgendaActivity final : public Activity {
   bool networkShouldAbort(unsigned long started) const;
   void setSubscription();
 
+  // ---- bidirectional task API ----
+  void refreshTasks();
+  void setToken();
+  void completeSelectedTask();
+  freeink::SecureHttpClient* taskSession();
+  bool hasToken = false;
+  std::string taskToken;  // in-memory only, loaded from local SD config
+  std::vector<TickTickStore::Task> tasks;
+  int tasksSelected = 0, tasksScroll = 0;
+  std::string pendingCompletePid, pendingCompleteId;
+  std::unique_ptr<freeink::SecureHttpClient> taskSession_;
+
   View view = View::Today;
   Phase phase = Phase::Idle;
   int selected = 0;
@@ -93,7 +114,7 @@ class AgendaActivity final : public Activity {
   int detailLine = 0;
   int detailPageLines = 1;
 
-  Rect tabRects[3]{};
+  Rect tabRects[4]{};
   Rect refreshButton{0, 0, 0, 0};
   Rect configButton{0, 0, 0, 0};
   Rect backButton{0, 0, 0, 0};
