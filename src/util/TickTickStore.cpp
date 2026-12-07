@@ -291,29 +291,30 @@ int TickTickStore::fetchTasks(void* session, const std::string& token, std::vect
   }
   LOG_INF("TKTK", "projects count=%d", (int)projects.size());
 
-  // Step 2: fetch tasks per project. TickTick has no global task endpoint.
-  for (JsonObject project : projects) {
-    if (shouldAbort && shouldAbort()) { LOG_ERR("TKTK", "aborted during projects"); return -1; }
-    const char* pid = project["id"];
-    if (!pid || !*pid) continue;
-    const std::string dataUrl = std::string(API_BASE) + "/project/" + pid + "/data";
+  // Fetch tasks from one project data endpoint. `endpointPid` is the path
+  // segment ("inbox" or a real project id); the canonical project id used for
+  // write-back comes from the response's project.id (inbox = "inbox{userId}").
+  auto fetchOne = [&](const char* endpointPid) {
+    if (shouldAbort && shouldAbort()) { LOG_ERR("TKTK", "aborted during projects"); return; }
+    const std::string dataUrl = std::string(API_BASE) + "/project/" + endpointPid + "/data";
     String dataResponse;
     const int status = pluginhttp::request(asSession(session), dataUrl, "GET", "", headers, dataResponse,
                                            MAX_RESPONSE, nullptr, shouldAbort);
     if (status < 200 || status >= 300) {
-      LOG_ERR("TKTK", "project %.8s data http=%d", pid, status);
-      continue;  // skip a failing list
+      LOG_ERR("TKTK", "project %.8s data http=%d", endpointPid, status);
+      return;
     }
     JsonDocument doc;
     if (deserializeJson(doc, dataResponse) != DeserializationError::Ok) {
-      LOG_ERR("TKTK", "project %.8s data JSON parse failed", pid);
-      continue;
+      LOG_ERR("TKTK", "project %.8s data JSON parse failed", endpointPid);
+      return;
     }
-    const char* rawPid = doc["project"]["id"] | pid;
+    const char* rawPid = doc["project"]["id"];
+    const char* usePid = (rawPid && *rawPid) ? rawPid : endpointPid;
     JsonArray taskArr = doc["tasks"];
     if (taskArr.isNull()) {
-      LOG_ERR("TKTK", "project %.8s has no tasks array", pid);
-      continue;
+      LOG_INF("TKTK", "project %.8s has no tasks array", endpointPid);
+      return;
     }
     int total = 0, active = 0, done = 0;
     for (JsonObject item : taskArr) {
@@ -325,7 +326,7 @@ int TickTickStore::fetchTasks(void* session, const std::string& token, std::vect
       ++active;
       Task t;
       t.id = id;
-      t.pid = rawPid ? rawPid : pid;
+      t.pid = usePid;
       t.title = truncateUtf8(item["title"] | "", 160);
       if (t.title.empty()) t.title = "(untitled)";
       t.dueDate = item["dueDate"] | "";
@@ -335,8 +336,22 @@ int TickTickStore::fetchTasks(void* session, const std::string& token, std::vect
       tasks.push_back(std::move(t));
       if (tasks.size() >= MAX_TASKS) break;
     }
-    LOG_INF("TKTK", "project %.8s: total=%d active=%d done=%d", pid, total, active, done);
+    LOG_INF("TKTK", "project %.8s: total=%d active=%d done=%d", usePid, total, active, done);
+  };
+
+  // Step 2a: Inbox. Per TickTick Open API, the inbox project does NOT appear
+  // in GET /project and must be fetched from /project/inbox/data separately.
+  // New tasks created on the web/app default to the inbox, so skipping it
+  // makes freshly added to-dos invisible on the device.
+  fetchOne("inbox");
+
+  // Step 2b: every normal project returned by GET /project.
+  for (JsonObject project : projects) {
     if (tasks.size() >= MAX_TASKS) break;
+    const char* pid = project["id"];
+    if (!pid || !*pid) continue;
+    if (std::strncmp(pid, "inbox", 5) == 0) continue;  // already fetched above
+    fetchOne(pid);
   }
 
   // Merge in offline-pending ids so they stay hidden until write-back.
