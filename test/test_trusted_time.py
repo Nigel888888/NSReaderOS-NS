@@ -23,7 +23,7 @@ inline int configurations = 0;
 inline unsigned long ticks = 0;
 inline unsigned long millis() { return ticks; }
 inline void delay(unsigned long ms) { ticks += ms; }
-inline void configTzTime(const char* tz, const char*) {
+inline void configTzTime(const char* tz, const char*, const char* = nullptr, const char* = nullptr) {
   enabled = true;
   ++configurations;
   setenv("TZ", tz, 1);

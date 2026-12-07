@@ -26,6 +26,8 @@ struct { int status() { return WL_CONNECTED; } } WiFi;
 bool running = false, coreLocked = false, stopQueued = false;
 int execResult = ESP_OK, initResult = ESP_OK, startResult = ESP_OK;
 int execCalls = 0, stopCalls = 0, initCalls = 0, startCalls = 0;
+unsigned long fakeMillis = 0;
+unsigned long millis() { return fakeMillis; }
 bool esp_sntp_enabled() { return running; }
 // Deliberately do not drain the queue before the next locked API call.
 void esp_sntp_stop() { stopQueued = true; }
@@ -56,12 +58,14 @@ enum class ClockSyncState { Idle, Syncing, Succeeded, Failed };
 struct HalClock {
   bool _sntpInitialized = false, _useChinaServers = false;
   ClockSyncState _syncState = ClockSyncState::Idle;
+  unsigned long _lastAttemptMs = 0;
   bool startSntp();
 };
 void reset() {
   running = coreLocked = stopQueued = false;
   execResult = initResult = startResult = ESP_OK;
   execCalls = stopCalls = initCalls = startCalls = 0;
+  fakeMillis = 0;
 }
 '''
         checks = r'''
@@ -75,6 +79,7 @@ int main() {
     assert(execCalls == 1 && stopCalls == int(externalRunning));
     assert(initCalls == 1 && startCalls == 1);
     assert(clock._sntpInitialized && clock._syncState == ClockSyncState::Syncing);
+    assert(clock._lastAttemptMs == fakeMillis);
     assert(clock.startSntp());
     assert(execCalls == 1 && initCalls == 1 && startCalls == 1);
   }

@@ -25,6 +25,10 @@ class HalClock {
   bool _useChinaServers = false;
   ClockSyncState _syncState = ClockSyncState::Idle;
   unsigned long _lastSyncMs = 0;
+  // Timestamp of the last SNTP attempt. A stalled or failed sync must be
+  // retried after a backoff; otherwise the clock stays pinned to the RTC/NVS
+  // fallback value and date-driven views (home calendar, reading stats) freeze.
+  unsigned long _lastAttemptMs = 0;
 
   bool restoreSystemTimeFromRtc();
   bool updateRtcFromSystemTime();

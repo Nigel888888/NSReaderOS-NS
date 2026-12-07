@@ -24,6 +24,9 @@ constexpr time_t MIN_TRUSTED_EPOCH = 1704016800;  // 2023-12-31 10:00 UTC
 constexpr uint16_t MIN_TRUSTED_YEAR = 2023;
 constexpr uint16_t MAX_RTC_YEAR = 2099;
 constexpr time_t MAX_RTC_WRITE_SKEW_SECONDS = 2;
+// Retry a failed/stalled SNTP attempt no more often than this, and re-sync at
+// least this often even after a success so a frozen RTC cannot pin the clock.
+constexpr unsigned long CLOCK_SYNC_RETRY_MS = 5UL * 60UL * 1000UL;  // 5 minutes
 
 int32_t daysFromCivil(int year, const unsigned month, const unsigned day) {
   year -= month <= 2;
@@ -185,8 +188,12 @@ bool HalClock::startSntp() {
       _syncState = ClockSyncState::Failed;
       return false;
     }
-    esp_sntp_config_t config =
-        ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(2, ESP_SNTP_SERVER_LIST("pool.ntp.org", "time.nist.gov"));
+    // Mainland-reachable servers are listed first so time sync does not depend
+    // on the content profile: pool.ntp.org / time.nist.gov are frequently
+    // unreachable from CN networks, which froze the date-driven home calendar
+    // and reading stats. The global servers remain as fallbacks.
+    esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(
+        4, ESP_SNTP_SERVER_LIST("ntp.aliyun.com", "ntp.tencent.com", "cn.pool.ntp.org", "pool.ntp.org"));
     if (_useChinaServers) {
       config = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(
           3, ESP_SNTP_SERVER_LIST("ntp.aliyun.com", "ntp.tencent.com", "cn.pool.ntp.org"));
@@ -208,6 +215,7 @@ bool HalClock::startSntp() {
   }
 
   _syncState = ClockSyncState::Syncing;
+  _lastAttemptMs = millis();
   LOG_INF("CLK", "SNTP sync started");
   return true;
 }
@@ -274,10 +282,26 @@ void HalClock::update() {
     completeSync();
   }
 
+  // An SNTP attempt can stall forever when every server is unreachable: it
+  // never reaches COMPLETED, so the old code left _syncState == Syncing and
+  // never retried, pinning the clock to the RTC/NVS fallback date. Reclaim a
+  // stalled attempt after the retry window so it can be restarted.
+  if (_sntpInitialized && _syncState == ClockSyncState::Syncing &&
+      millis() - _lastAttemptMs >= CLOCK_SYNC_RETRY_MS) {
+    LOG_INF("CLK", "SNTP attempt stalled; restarting");
+    stopSntp();
+    _syncState = ClockSyncState::Failed;
+  }
+
   const bool fresh = _syncState == ClockSyncState::Succeeded && millis() - _lastSyncMs < CONFIG_LWIP_SNTP_UPDATE_DELAY;
-  const bool syncDue = !_wifiWasConnected || (_syncState == ClockSyncState::Succeeded && !fresh);
+  const bool failedRetryDue = (_syncState == ClockSyncState::Failed || _syncState == ClockSyncState::Idle) &&
+                              millis() - _lastAttemptMs >= CLOCK_SYNC_RETRY_MS;
+  const bool syncDue = !_wifiWasConnected || (_syncState == ClockSyncState::Succeeded && !fresh) || failedRetryDue;
   if (_autoSyncEnabled && !_sntpInitialized && syncDue) {
     startSntp();
+    // Back off on failure too: otherwise a Failed state retries every frame.
+    // On success this matches the timestamp startSntp() just recorded.
+    _lastAttemptMs = millis();
   }
   _wifiWasConnected = true;
 }

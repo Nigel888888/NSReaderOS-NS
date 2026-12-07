@@ -62,7 +62,10 @@ void configureSntp() {
   const char* currentTz = getenv("TZ");
   char timezone[64];
   snprintf(timezone, sizeof(timezone), "%s", currentTz ? currentTz : "UTC0");
-  configTzTime(timezone, "pool.ntp.org");
+  // Mainland-reachable servers first: the default pool.ntp.org is frequently
+  // unreachable from CN networks, which stalled time sync and froze the
+  // date-driven home calendar and reading stats.
+  configTzTime(timezone, "ntp.aliyun.com", "ntp.tencent.com", "cn.pool.ntp.org");
 }
 
 }  // namespace
