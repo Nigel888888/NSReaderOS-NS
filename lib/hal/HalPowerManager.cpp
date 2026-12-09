@@ -20,6 +20,10 @@
 #include <driver/gpio.h>
 #include <esp_sleep.h>
 #include <soc/soc_caps.h>
+#if FREEINK_DEVICE_READPICO
+#include <esp_system.h>
+#include <Preferences.h>
+#endif
 
 #include <atomic>
 #include <cassert>
@@ -45,6 +49,61 @@ HalPowerManager powerManager;  // Singleton instance
 static constexpr gpio_num_t XTEINK_C3_GPIO13 = GPIO_NUM_13;
 
 namespace {
+#if FREEINK_DEVICE_READPICO
+// NVS record survives the PMU cutting the host rail, unlike serial/RTC logs.
+// Stage semantics:
+//   1 full-off request issued, 2 full-off acknowledged, 3 full-off failed,
+//   4 soft-sleep acknowledged, 5 handoff failed / host left idling.
+constexpr char kPowerDiagNamespace[] = "pwrdiag";
+constexpr uint32_t kPowerShutdownMagic = 0x4E535244;  // "NSRD"
+constexpr uint32_t kShutdownRequested = 1;
+constexpr uint32_t kFullOffAcknowledged = 2;
+constexpr uint32_t kFullOffFailed = 3;
+constexpr uint32_t kSoftSleepAcknowledged = 4;
+constexpr uint32_t kShutdownHandoffFailed = 5;
+
+void writePowerDiag(const uint32_t stage, const uint16_t mv, const uint16_t socPermille,
+                    const uint8_t chargeState, const bool usbConnected) {
+  Preferences prefs;
+  if (!prefs.begin(kPowerDiagNamespace, false)) return;
+  prefs.putUInt("magic", kPowerShutdownMagic);
+  prefs.putUInt("stage", stage);
+  prefs.putUInt("mv", mv);
+  prefs.putUInt("soc", socPermille);
+  prefs.putUInt("chg", chargeState);
+  prefs.putUInt("usb", usbConnected ? 1U : 0U);
+  prefs.putUInt("uptime", millis());
+  prefs.end();
+}
+
+void logLastShutdownRecord() {
+  Preferences prefs;
+  if (!prefs.begin(kPowerDiagNamespace, true)) return;
+  const uint32_t magic = prefs.getUInt("magic", 0);
+  if (magic == kPowerShutdownMagic) {
+    const uint32_t stage = prefs.getUInt("stage", 0);
+    const uint32_t mv = prefs.getUInt("mv", 0);
+    const uint32_t soc = prefs.getUInt("soc", 0);
+    const uint32_t chg = prefs.getUInt("chg", 0);
+    const uint32_t usb = prefs.getUInt("usb", 0);
+    const uint32_t uptime = prefs.getUInt("uptime", 0);
+    const int resetReason = static_cast<int>(esp_reset_reason());
+    LOG_INF("PWR",
+            "Last shutdown diag: stage=%u mV=%u permille=%u chg=%u usb=%u uptime=%ums reset=%d",
+            static_cast<unsigned>(stage), static_cast<unsigned>(mv), static_cast<unsigned>(soc),
+            static_cast<unsigned>(chg), static_cast<unsigned>(usb), static_cast<unsigned>(uptime), resetReason);
+    (void)stage;
+    (void)mv;
+    (void)soc;
+    (void)chg;
+    (void)usb;
+    (void)uptime;
+    (void)resetReason;
+  }
+  prefs.end();
+}
+#endif  // FREEINK_DEVICE_READPICO
+
 #if !FREEINK_DEVICE_READPICO
 struct StandbyRetention {
   int8_t pin;
@@ -77,25 +136,62 @@ StandbyRetention standbyRetention() {
 // is logged here; a returned hook means the PMU never cut the rail, and the SDK
 // then idles instead of sleeping.
 void readPicoHostShutdown() {
+  uint16_t pmuMv = 0;
+  uint16_t pmuSocPermille = 0;
+  uint8_t pmuChargeState = 0;
+  const bool pmuValid = BoardReadPico::pmuBattery(pmuMv, pmuSocPermille, pmuChargeState);
+  const bool usbConnected = gpio.isUsbConnected();
+#if defined(RICKYOS_PRODUCT)
+  const char* requestedMode = "PMU_REQUEST_OFF";
+#else
+  const char* requestedMode = "PMU_SOFT_SLEEP";
+#endif
+  (void)requestedMode;
+  LOG_INF("PWR", "Shutdown handoff start: mode=%s pmu=%d mV=%u permille=%u chg=%u usb=%d", requestedMode,
+          pmuValid ? 1 : 0, static_cast<unsigned>(pmuMv), static_cast<unsigned>(pmuSocPermille),
+          static_cast<unsigned>(pmuChargeState), usbConnected ? 1 : 0);
+  // Persist before touching the PMU: a successful power-off can cut the host rail
+  // before the return value can be written or flushed to serial.
+  writePowerDiag(kShutdownRequested, pmuMv, pmuSocPermille, pmuChargeState, usbConnected);
+
 #ifdef RICKYOS_PRODUCT
   // RickyOS power-off is the real off (the reference firmware's APP_SLEEP_OFF): the
   // side key has to be held about a second to turn it back on. Soft sleep woke on a
   // short press, which RickyOS uses for Standby.
-  if (BoardReadPico::pmuPowerOff()) return;
+  if (BoardReadPico::pmuPowerOff()) {
+    writePowerDiag(kFullOffAcknowledged, pmuMv, pmuSocPermille, pmuChargeState, usbConnected);
+    LOG_INF("PWR", "PMU full power-off acknowledged");
+    return;
+  }
+  writePowerDiag(kFullOffFailed, pmuMv, pmuSocPermille, pmuChargeState, usbConnected);
   LOG_ERR("PWR", "PMU power-off handoff failed; trying soft sleep");
-  if (BoardReadPico::pmuSoftSleep()) return;
+  if (BoardReadPico::pmuSoftSleep()) {
+    writePowerDiag(kSoftSleepAcknowledged, pmuMv, pmuSocPermille, pmuChargeState, usbConnected);
+    LOG_INF("PWR", "PMU soft sleep acknowledged after full-off failure");
+    return;
+  }
 #else
   // The sleep-screen path: HOST_SOFT_SLEEP asks the PMU to drop the host EN rail
   // (same endpoint as the reference firmware's APP_SLEEP_DEEP). It only accepts
   // the request from RUNNING, which it re-establishes internally.
-  if (BoardReadPico::pmuSoftSleep()) return;
+  if (BoardReadPico::pmuSoftSleep()) {
+    writePowerDiag(kSoftSleepAcknowledged, pmuMv, pmuSocPermille, pmuChargeState, usbConnected);
+    LOG_INF("PWR", "PMU soft sleep acknowledged");
+    return;
+  }
 
   LOG_ERR("PWR", "PMU soft-sleep handoff failed; requesting a full power-off");
-  if (BoardReadPico::pmuPowerOff()) return;
+  if (BoardReadPico::pmuPowerOff()) {
+    writePowerDiag(kFullOffAcknowledged, pmuMv, pmuSocPermille, pmuChargeState, usbConnected);
+    LOG_INF("PWR", "PMU full power-off acknowledged after soft-sleep failure");
+    return;
+  }
+  writePowerDiag(kFullOffFailed, pmuMv, pmuSocPermille, pmuChargeState, usbConnected);
 #endif
 
   // Nothing else can turn this board off, and there is no wake source to arm, so
   // report it and let the SDK idle rather than entering a wake-less deep sleep.
+  writePowerDiag(kShutdownHandoffFailed, pmuMv, pmuSocPermille, pmuChargeState, usbConnected);
   LOG_ERR("PWR", "PMU power-off handoff failed; no ESP wake source, idling");
 }
 
@@ -256,6 +352,7 @@ void HalPowerManager::begin() {
   // ran before this). Every other target leaves the hook unset and keeps the
   // existing esp_deep_sleep_start() behaviour byte-for-byte.
   freeink::PowerManager::setHostShutdownHook(&readPicoHostShutdown);
+  logLastShutdownRecord();
 #endif
 #if FREEINK_DEVICE_WAVESHARE_EPAPER_397
   if (!Waveshare397Power::begin()) LOG_ERR("PWR", "AXP2101 initialization failed");
