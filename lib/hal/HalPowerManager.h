@@ -39,10 +39,11 @@ class HalPowerManager {
 #endif
   static constexpr unsigned long IDLE_POWER_SAVING_MS = 3000;  // ms
   static constexpr unsigned long BATTERY_POLL_MS = 1500;       // ms
-  // The PMU SOC is not field-calibrated. Allow it to sit this far above the
-  // voltage-derived level before the display is capped; the tolerance keeps
-  // normal voltage sag from causing a visible cliff.
-  static constexpr uint8_t BATTERY_VOLTAGE_TOLERANCE_PCT = 15;
+  // The PMU SOC is not field-calibrated. Field logs showed 4.05 V reported as
+  // 100%, while the voltage curve puts that cell near 90%; a 15-point allowance
+  // was enough to hide that error. Keep a 5-point allowance for refresh sag,
+  // but no longer let a 90%-voltage cell display a full battery.
+  static constexpr uint8_t BATTERY_VOLTAGE_TOLERANCE_PCT = 5;
   // Discharge may drop immediately, but a rebound is paced so a stale PMU SOC
   // cannot turn a sagged 15% into 77% after an e-ink refresh. Active charging
   // is allowed to climb faster, but only on PMU state 2 (not FULL_INFERRED).
