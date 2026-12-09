@@ -78,7 +78,10 @@ void writePowerDiag(const uint32_t stage, const uint16_t mv, const uint16_t socP
 
 void logLastShutdownRecord() {
   Preferences prefs;
-  if (!prefs.begin(kPowerDiagNamespace, true)) return;
+  // Read/write mode deliberately: the namespace does not exist on the first
+  // boot after upgrading, and Preferences logs NOT_FOUND as an [E] line when
+  // opened read-only. Opening writable creates the empty namespace silently.
+  if (!prefs.begin(kPowerDiagNamespace, false)) return;
   const uint32_t magic = prefs.getUInt("magic", 0);
   if (magic == kPowerShutdownMagic) {
     const uint32_t stage = prefs.getUInt("stage", 0);
