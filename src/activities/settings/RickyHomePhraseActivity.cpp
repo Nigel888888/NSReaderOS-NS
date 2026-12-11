@@ -14,6 +14,12 @@
 #include "fontIds.h"
 #include "util/RickyStorageLayout.h"
 
+namespace {
+// Imported banners are converted to this exact 1-bit size; show it beside the
+// picker so replacements do not need to be guessed from the preview.
+constexpr char kBannerSizeHint[] = "684 x 340 px";
+}  // namespace
+
 const char* RickyHomePhraseActivity::headerTitle() const { return tr(STR_RICKY_PHRASE_TITLE); }
 
 void RickyHomePhraseActivity::buildScreen(UiScreen& screen) {
@@ -77,6 +83,7 @@ void RickyHomePhraseActivity::buildScreen(UiScreen& screen) {
       tr(STR_RICKY_BANNER_FONT_MANQUE), tr(STR_RICKY_BANNER_FONT_SOUNSO)};
   rows[0].label = tr(STR_RICKY_PHRASE_EDIT);
   rows[1].label = tr(STR_RICKY_BANNER_CHOOSE);
+  rows[1].subtitle = kBannerSizeHint;
   rows[2].label = tr(STR_RICKY_BANNER_CLEAR);
   rows[3].label = tr(STR_RICKY_BANNER_FONT);
   rows[3].subtitle = kFontLabels[SETTINGS.rickyBannerFont < CrossPointSettings::RICKY_BANNER_FONT_COUNT
