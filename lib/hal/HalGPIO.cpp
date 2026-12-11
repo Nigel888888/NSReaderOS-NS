@@ -425,7 +425,8 @@ bool HalGPIO::suspendTouchForStandby() {
   if (!inputBegun) return false;
   // CST836U deep sleep is only recoverable through its RST pulse; InputManager
   // owns that path and clears stale contact state while doing so.
-  return inputMgr.prepareForDeepSleep();
+  inputMgr.prepareForDeepSleep();
+  return true;
 #else
   return false;
 #endif
