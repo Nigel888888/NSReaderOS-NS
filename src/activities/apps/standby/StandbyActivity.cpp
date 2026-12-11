@@ -534,7 +534,9 @@ bool StandbyActivity::tryLightSleep(const uint32_t idleMs) {
     const unsigned long standbyMs = millis() - enteredMs_;
     if (standbyMs < powerOffMs) {
       const uint32_t remainingSeconds = static_cast<uint32_t>((powerOffMs - standbyMs) / 1000UL);
-      if (remainingSeconds > 0) maxSleepSeconds = std::min(maxSleepSeconds, remainingSeconds);
+      // Assign even when the remainder is <1 s: the guard below then keeps the
+      // host awake so the auto-off check in loop() fires on the next pass.
+      maxSleepSeconds = std::min(maxSleepSeconds, remainingSeconds);
     }
   }
   // The critical-battery guard runs before sleep. Keep it at a one-minute
