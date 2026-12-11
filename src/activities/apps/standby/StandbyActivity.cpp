@@ -54,7 +54,17 @@ constexpr uint32_t kWifiTimeoutMs = 15000u;  // Same as WifiSelectionActivity
 constexpr uint32_t kNtpTimeoutMs = 12000u;
 constexpr uint32_t kSyncDelayMs = 1500u;
 #if CROSSPOINT_EMULATED == 0
-constexpr uint32_t kMaxLightSleepSeconds = 60u;
+// A static wallpaper does not need a host wake every minute: WallpaperFace asks
+// for 3600 s when no clock/date overlay is selected. The HAL already re-arms
+// light sleep after the PMU's 30 s battery sample, so the timer only has to
+// bound the host wake. 15 min keeps auto-off and critical-battery checks close
+// enough while removing ~14 needless Standby loop wakes per 15 min.
+constexpr uint32_t kMaxLightSleepSeconds = 900u;
+// Near-empty cells still get the old 60 s cadence so the raw-voltage cutoff in
+// checkStandbyCriticalBattery() is not deferred by a long sleep window.
+constexpr uint16_t kNearEmptyBatteryMv = 3600;
+constexpr uint8_t kNearEmptyBatteryPercent = 10;
+constexpr uint32_t kNearEmptyMaxLightSleepSeconds = 60u;
 #endif
 
 #if defined(RICKYOS_PRODUCT) && CROSSPOINT_EMULATED == 0
@@ -515,7 +525,29 @@ bool StandbyActivity::tryLightSleep(const uint32_t idleMs) {
     return false;
   }
 
-  const uint32_t seconds = std::clamp<uint32_t>(currentFace_->secondsUntilNextWake(), 1, kMaxLightSleepSeconds);
+  uint32_t maxSleepSeconds = kMaxLightSleepSeconds;
+  // Never sleep past the user's auto-off deadline: without this clamp a 15 min
+  // window could delay a configured 1 h power-off by up to 14 min.
+#ifdef RICKYOS_PRODUCT
+  const unsigned long powerOffMs = SETTINGS.getStandbyPowerOffMs();
+  if (powerOffMs > 0) {
+    const unsigned long standbyMs = millis() - enteredMs_;
+    if (standbyMs < powerOffMs) {
+      const uint32_t remainingSeconds = static_cast<uint32_t>((powerOffMs - standbyMs) / 1000UL);
+      if (remainingSeconds > 0) maxSleepSeconds = std::min(maxSleepSeconds, remainingSeconds);
+    }
+  }
+  // The critical-battery guard runs before sleep. Keep it at a one-minute
+  // cadence when the raw telemetry is close to the cutoff.
+  static const BatteryMonitor battery;
+  const BatteryMonitor::Status status = battery.readStatus();
+  if ((status.millivoltsKnown && status.millivolts <= kNearEmptyBatteryMv) ||
+      (status.percentageKnown && status.percentage <= kNearEmptyBatteryPercent)) {
+    maxSleepSeconds = std::min(maxSleepSeconds, kNearEmptyMaxLightSleepSeconds);
+  }
+#endif
+  if (maxSleepSeconds == 0) return false;
+  const uint32_t seconds = std::clamp<uint32_t>(currentFace_->secondsUntilNextWake(), 1, maxSleepSeconds);
   HalPowerManager::LightSleepWakeReason wakeReason;
   {
     RenderLock lock;

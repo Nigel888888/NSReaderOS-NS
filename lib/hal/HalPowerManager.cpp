@@ -225,7 +225,10 @@ HalPowerManager::LightSleepWakeReason lightSleepReadPico(const uint32_t seconds)
   // interrupt, but it is not user input. Returning to Standby for every sample
   // kept the host awake for the resleep delay, so re-arm the remaining sleep
   // here instead. Cap the loop so a stuck line cannot spin forever.
-  constexpr uint8_t kMaxNonKeyResleeps = 16;
+  // A 15 min Standby window contains about 30 PMU battery samples. Let the HAL
+  // absorb them without returning to the app loop; the loop count is still a
+  // hard bound so a stuck INT# line cannot spin forever.
+  constexpr uint8_t kMaxNonKeyResleeps = 32;
 
   if (seconds == 0) {
     LOG_ERR("PWR", "Invalid light-sleep request: seconds=0");

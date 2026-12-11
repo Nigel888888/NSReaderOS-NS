@@ -139,8 +139,13 @@ constexpr int kUiFullCleanEvery = 300;
 // ULTRA cleans every frame, HD every 5, FAST every 10, FASTEST keeps the sparse
 // legacy cadence (maximum speed).
 constexpr int kUiCleanEveryUltra = 1;
-constexpr int kUiCleanEveryHd = 5;
-constexpr int kUiCleanEveryFast = 10;
+// Every GC16 clean flashes and costs a full waveform, so the default FAST UI
+// cadence is deliberately sparse. Ghost residue is handled separately by the
+// navigation path; these counters only re-anchor the panel after ordinary
+// interaction frames. HD remains visibly cleaner; FASTEST keeps the legacy
+// 300-frame sweep.
+constexpr int kUiCleanEveryHd = 15;
+constexpr int kUiCleanEveryFast = 40;
 
 // Navigation ghosting: FAST-only light-sweep trial. Every main-tab switch uses
 // pure FAST (DU), which never pre-blackens the panel, so no switch flashes.

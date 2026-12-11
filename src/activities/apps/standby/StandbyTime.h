@@ -5,7 +5,11 @@
 // Shared time helpers used by Standby and its faces.
 namespace standby_time {
 
-constexpr uint32_t kLightSleepIdleMs = 35000u;
+// The picture-only standby face has no per-minute work. Waiting 35 s before the
+// first light sleep kept the host awake for 27 extra seconds on every entry;
+// 8 s is enough for the initial frame to land and for a deliberate key press to
+// be answered before the panel goes quiet.
+constexpr uint32_t kLightSleepIdleMs = 8000u;
 // Fallback after a wake that was neither the key nor the timer. The PMU raises
 // BATTERY_SAMPLE_READY (0x11) every 30 s and has no command to mask it; the HAL
 // now re-arms the remaining light sleep inside lightSleepReadPico(), so this
