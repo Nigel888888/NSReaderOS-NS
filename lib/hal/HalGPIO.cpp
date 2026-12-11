@@ -420,6 +420,29 @@ void HalGPIO::prepareForDeepSleep() {
   inputMgr.prepareForDeepSleep();
 }
 
+bool HalGPIO::suspendTouchForStandby() {
+#if FREEINK_DEVICE_READPICO && CROSSPOINT_EMULATED == 0
+  if (!inputBegun) return false;
+  // CST836U deep sleep is only recoverable through its RST pulse; InputManager
+  // owns that path and clears stale contact state while doing so.
+  return inputMgr.prepareForDeepSleep();
+#else
+  return false;
+#endif
+}
+
+bool HalGPIO::resumeTouchAfterStandby() {
+#if FREEINK_DEVICE_READPICO && CROSSPOINT_EMULATED == 0
+  if (!inputBegun) return false;
+  // Public, idempotent re-entry: on Read Pico this dispatches to
+  // beginCst836u(), which pulses RST and re-enables reporting.
+  inputMgr.begin();
+  return true;
+#else
+  return false;
+#endif
+}
+
 bool HalGPIO::restoreTouchAfterDisplayReset() { return inputMgr.reinitializeTouchAfterSharedReset(); }
 
 void HalGPIO::setSharedConfirmPowerShortPressEmitsPower(const bool enabled) {

@@ -47,6 +47,7 @@ class StandbyActivity final : public Activity {
   DisplayMode mode_ = DisplayMode::Normal;
   uint32_t lastInputMs_ = 0;
   bool inverseMode_ = false;  // Confirm toggles black-bg/white-content. Not persisted.
+  bool touchSuspendedForLightSleep_ = false;
 
   void switchFace(int8_t delta);
   void startTimeSync();

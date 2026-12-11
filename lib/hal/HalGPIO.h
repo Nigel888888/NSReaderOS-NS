@@ -146,6 +146,11 @@ class HalGPIO {
   // runs mid-frame; without this the incoming activity double-activates).
   void clearTouchTapEvent();
   void prepareForDeepSleep();
+  // Standby light sleep cannot wake on CST836U INT# (GPIO43 is not armed), but
+  // leaving the controller in report mode costs about 5 mA. Suspend it around
+  // the light-sleep window and reinitialize it on wake.
+  bool suspendTouchForStandby();
+  bool resumeTouchAfterStandby();
   bool restoreTouchAfterDisplayReset();
   void setSharedConfirmPowerShortPressEmitsPower(bool enabled);
 

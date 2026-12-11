@@ -247,6 +247,12 @@ void StandbyActivity::onEnter() {
 
 void StandbyActivity::onExit() {
   STANDBY_DIAG("standby exit (up %lus)", (millis() - enteredMs_) / 1000);
+#if CROSSPOINT_EMULATED == 0
+  if (touchSuspendedForLightSleep_) {
+    gpio.resumeTouchAfterStandby();
+    touchSuspendedForLightSleep_ = false;
+  }
+#endif
   switch (syncState_) {
     case SyncState::Idle:
     case SyncState::Delayed:
@@ -550,11 +556,25 @@ bool StandbyActivity::tryLightSleep(const uint32_t idleMs) {
 #endif
   if (maxSleepSeconds == 0) return false;
   const uint32_t seconds = std::clamp<uint32_t>(currentFace_->secondsUntilNextWake(), 1, maxSleepSeconds);
+#if FREEINK_DEVICE_READPICO && CROSSPOINT_EMULATED == 0
+  // The CST836U cannot wake this sleep (GPIO43 is not armed), so keeping it in
+  // ~5 mA report mode buys nothing. Suspend once; the HAL absorbs the PMU's
+  // 30 s sample wakes inside this call.
+  if (!touchSuspendedForLightSleep_ && gpio.suspendTouchForStandby()) {
+    touchSuspendedForLightSleep_ = true;
+  }
+#endif
   HalPowerManager::LightSleepWakeReason wakeReason;
   {
     RenderLock lock;
     wakeReason = powerManager.lightSleepFor(seconds);
   }
+#if FREEINK_DEVICE_READPICO && CROSSPOINT_EMULATED == 0
+  if (touchSuspendedForLightSleep_) {
+    gpio.resumeTouchAfterStandby();
+    touchSuspendedForLightSleep_ = false;
+  }
+#endif
   switch (wakeReason) {
     case HalPowerManager::LightSleepWakeReason::Timer:
       STANDBY_DIAG("wake: timer");
