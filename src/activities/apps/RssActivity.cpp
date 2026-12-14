@@ -845,14 +845,18 @@ void RssActivity::lookupBodyWord(const int x, const int y) {
   // need them while the dictionary grabs its inflate window.
   rows.clear();
   rows.shrink_to_fit();
-  // The article index is the single largest resident heap block (~100 entries,
-  // each with several std::string fields). Dictionary::readDefinition() refuses
-  // a lookup when ESP.getMaxAllocHeap() < definition + 8KB, so even with the
-  // dictzip ring moved to PSRAM this index can starve that internal-heap guard.
-  // Park it for the duration of the lookup; `book` was copied out above and the
-  // reading view is restored from `bodyText`, so nothing here still needs it.
-  std::vector<RssStore::Article> parkedArticles;
-  parkedArticles.swap(articles);
+  // ROOT CAUSE (v45): the old code did `parkedArticles.swap(articles)` here and
+  // claimed it "parked" the index to free heap. A vector swap only exchanges
+  // pointers - the local `parkedArticles` still owns the very same heap buffer,
+  // so NOTHING was actually released. The 32 KB inflate ring + definition
+  // buffer then hit "low memory" on the fragmented internal heap.
+  // Really release both rebuildable indices. They are cheap to reload from SD;
+  // `book`, `token` and `context` were already copied out above, and the
+  // reading view is restored from the untouched `bodyText`.
+  articles.clear();
+  articles.shrink_to_fit();
+  feeds.clear();
+  feeds.shrink_to_fit();
 
   Dictionary dict;
   bool ok = dict.open(SETTINGS.dictionaryName);
@@ -867,8 +871,12 @@ void RssActivity::lookupBodyWord(const int x, const int y) {
   const bool found = ok && dict.lookup(token.c_str(), definition, headword, &result);
   dictionaryBusy = false;
 
-  // Give the article index back before any rebuild that walks it.
-  articles.swap(parkedArticles);
+  // Reload both indices from SD now that the dictionary memory is free. Use
+  // the plain store loaders (not the Activity wrappers) so no row list is
+  // rebuilt here - wrapBodyLines()/rebuildUpdateRows() below restore the exact
+  // reading-view state, and the next tab switch rebuilds its own rows.
+  RssStore::loadArticles(articles);
+  RssStore::loadFeeds(feeds);
 
   // Restore the reading view before leaving it: bodyText is untouched, so
   // wrapping it again rebuilds both the lines and the word boxes.
