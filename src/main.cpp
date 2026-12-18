@@ -1231,17 +1231,27 @@ void loop() {
 
   // Check for any real user activity (button, touch, or tilt).
   static unsigned long lastActivityTime = millis();
-  if (mappedInputManager.wasAnyPressed() || mappedInputManager.wasAnyReleased() || gpio.wasTouchActivity() ||
-      halTiltSensor.hadActivity()) {
+  // Forced-standby clock: only genuine button/touch input resets it. Tilt is
+  // deliberately excluded -- a device lying flat can drift on the accelerometer
+  // and keep re-arming the sleep timer, which let the cell drain overnight.
+  static unsigned long lastGenuineInputMs = millis();
+  const bool anyButton = mappedInputManager.wasAnyPressed() || mappedInputManager.wasAnyReleased();
+  const bool anyTouch = gpio.wasTouchActivity();
+  const bool anyTilt = halTiltSensor.hadActivity();
+  if (anyButton || anyTouch || anyTilt) {
     lastActivityTime = millis();         // Reset inactivity timer
     powerManager.setPowerSaving(false);  // Restore normal CPU frequency on user activity
   }
+  if (anyButton || anyTouch) lastGenuineInputMs = millis();
 #ifdef RICKYOS_PRODUCT
   // Standby closes itself on a key press that woke its light sleep, which this loop
   // never saw as input: leaving Standby is activity, or idle would reopen it at once.
   static bool standbyWasShowing = false;
   const bool standbyShowingNow = activityManager.standbyShowing();
-  if (standbyWasShowing && !standbyShowingNow) lastActivityTime = millis();
+  if (standbyWasShowing && !standbyShowingNow) {
+    lastActivityTime = millis();
+    lastGenuineInputMs = millis();
+  }
   standbyWasShowing = standbyShowingNow;
 #endif
   // preventAutoSleep() is intentionally NOT folded into the activity check above:
@@ -1327,6 +1337,22 @@ void loop() {
     STANDBY_DIAG("auto-standby after %lus idle", sleepTimeoutMs / 1000);
     activityManager.openStandby();
     lastActivityTime = millis();
+    lastGenuineInputMs = millis();
+    return;
+  }
+  // Forced standby on genuine inactivity: independent of the user's auto-sleep
+  // setting (including "Never") and of accelerometer drift. A device left on a
+  // static page must reach Standby's light sleep before the cell is drained.
+  // Standby itself owns touch suspension, PMU-sample re-sleep and the raw-voltage
+  // low-battery cutoff, so entering it is the single reliable way to stop the drain.
+  constexpr unsigned long kForcedStandbyIdleMs = 15UL * 60UL * 1000UL;
+  if (!activityManager.standbyShowing() && !activityManager.preventAutoSleep() &&
+      millis() - lastGenuineInputMs >= kForcedStandbyIdleMs) {
+    LOG_INF("SLP", "Forced standby after %lums genuine idle (auto-sleep=%lums)", kForcedStandbyIdleMs, sleepTimeoutMs);
+    STANDBY_DIAG("forced standby after %lus genuine idle", kForcedStandbyIdleMs / 1000);
+    activityManager.openStandby();
+    lastActivityTime = millis();
+    lastGenuineInputMs = millis();
     return;
   }
 #else
