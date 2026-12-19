@@ -525,7 +525,12 @@ bool StandbyActivity::tryLightSleep(const uint32_t idleMs) {
 #ifdef RICKYOS_STANDBY_DIAG
   const bool usbBlocks = false;  // diag: light-sleep with the cable in, to watch the wake
 #else
-  const bool usbBlocks = gpio.isUsbConnected();
+  // Charging from a charger is not a reason to stay awake. isUsbConnected()
+  // reads the PMU charge state on Read Pico, so blocking on it kept a device
+  // left charging in Standby awake at 80 MHz all night (touch still in report
+  // mode) and it charged only at the difference. Only a USB data host (PC)
+  // blocks sleep now, because light sleep drops the USB-Serial/JTAG link.
+  const bool usbBlocks = gpio.isUsbConnected() && gpio.usbDataHostActive();
 #endif
   if (!standby_time::shouldLightSleep(idleMs, syncActive, wifiActive, usbBlocks, hardwareAllowed)) {
     return false;

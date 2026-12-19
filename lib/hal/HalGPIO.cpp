@@ -23,7 +23,7 @@
 #include "MurphyM4BatchPreference.h"
 #endif
 
-#if FREEINK_DEVICE_WAVESHARE_EPAPER_397 || FREEINK_DEVICE_METALIO_EINK4
+#if FREEINK_DEVICE_WAVESHARE_EPAPER_397 || FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_READPICO
 #include <soc/usb_serial_jtag_reg.h>
 #endif
 
@@ -561,6 +561,39 @@ bool HalGPIO::isUsbConnected() const {
   // Caveat: charge termination at 100% reads as "not connected".
   static const BatteryMonitor battery;
   return battery.isCharging();
+}
+
+bool HalGPIO::usbDataHostActive() const {
+#if FREEINK_DEVICE_READPICO
+  // The USB-Serial/JTAG SOF frame counter advances at 1 kHz only while a real
+  // USB host drives the bus; a charger that only supplies VBUS leaves it
+  // frozen. Standby calls this from its idle loop every few tens of ms.
+  // Answer false only after observing no advance between two fresh samples:
+  // the first call after a light-sleep gap (or boot) only seeds the baseline,
+  // so a PC host is never mistaken for a charger and slept through.
+  static uint32_t lastFrame = 0;
+  static unsigned long lastCallMs = 0;
+  static unsigned long lastAdvanceMs = 0;
+  static bool seeded = false;
+  if (!seeded) {
+    lastFrame = REG_READ(USB_SERIAL_JTAG_FRAM_NUM_REG);
+    delay(2);
+    seeded = true;
+  }
+  const uint32_t frame = REG_READ(USB_SERIAL_JTAG_FRAM_NUM_REG);
+  const unsigned long now = millis();
+  const bool longGap = lastCallMs != 0 && (now - lastCallMs) > 2000UL;
+  lastCallMs = now;
+  if (frame != lastFrame) {
+    lastFrame = frame;
+    lastAdvanceMs = now;
+    return true;
+  }
+  if (longGap) return true;  // just woke from a sleep: sample once more
+  return lastAdvanceMs != 0 && (now - lastAdvanceMs) < 1500UL;
+#else
+  return true;
+#endif
 }
 
 bool HalGPIO::coldBootImpliesPowerButton() const {

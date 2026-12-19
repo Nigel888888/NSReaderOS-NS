@@ -163,6 +163,14 @@ class HalGPIO {
   // Check if USB is connected
   bool isUsbConnected() const;
 
+  // True while a USB data host (PC) is driving the USB-Serial/JTAG bus, as
+  // opposed to a charger that only supplies VBUS. Read Pico uses this so a
+  // device charging in Standby can still light-sleep (a data host blocks it,
+  // since light sleep drops the connection). Conservatively true until a
+  // fresh SOF sample is available, so a wake can never mistake a host for a
+  // charger; every other board returns true to keep the legacy USB gate.
+  bool usbDataHostActive() const;
+
   // Whether a cold boot with no USB detected can be trusted to mean a held
   // power button (Xteink-style button-energized rail with reliable USB
   // detection). When false, cold boots always proceed to a normal boot.
